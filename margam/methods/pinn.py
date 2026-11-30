@@ -262,7 +262,7 @@ class PINN:
             try:matches=json.dumps(state['network_spec'],sort_keys=True,allow_nan=False)==json.dumps(expected_spec,sort_keys=True,allow_nan=False)
             except (TypeError,ValueError):matches=False
             if not matches:raise ValueError('Checkpoint network architecture/settings differ from this recipe.')
-        elif expected_spec is not None and (expected_spec['type']!='fcnn' or expected_spec['options']):
+        elif expected_spec is not None and (expected_spec.get('type')!='fcnn' or expected_spec.get('options')):
             raise ValueError('This architecture requires a network settings checkpoint.')
         steps=state['iter']
         if type(steps) is not int or steps<0 or not isinstance(state['loss_history'],list) or not isinstance(state['training_history'],list) or len(state['loss_history'])!=steps or len(state['training_history'])!=steps:
@@ -312,16 +312,24 @@ class PINN:
                     raise ValueError('Invalid optimiser checkpoint tensor.')
         old_network=deepcopy(self.network.state_dict())
         old_optimiser=deepcopy(self.optimiser.state_dict())
+        old_points=self.collocation_point_sample
+        old_labels=self.collocation_point_labels
+        old_sampling=(self.sampling_controller.weights,self.sampling_controller.history) if self.sampling_controller is not None else None
         try:
             self.network.load_state_dict(state['network'])
             self.optimiser.load_state_dict(deepcopy(opt_state))
+            if sampling is not None:
+                new_labels=self._target(self.problem.residual_target,sampling[0])
+                self.collocation_point_sample,self.sampling_controller.weights,self.sampling_controller.history=sampling
+                self.collocation_point_labels=new_labels
         except Exception:
             self.network.load_state_dict(old_network)
             self.optimiser.load_state_dict(old_optimiser)
+            self.collocation_point_sample=old_points
+            self.collocation_point_labels=old_labels
+            if self.sampling_controller is not None and old_sampling is not None:
+                self.sampling_controller.weights,self.sampling_controller.history=old_sampling
             raise
-        if sampling is not None:
-            self.collocation_point_sample,self.sampling_controller.weights,self.sampling_controller.history=sampling
-            self.collocation_point_labels=self._target(self.problem.residual_target,self.collocation_point_sample)
         self.iter=steps
         self.loss_history=deepcopy(state['loss_history']);self.training_history=list(state['training_history'])
         return self

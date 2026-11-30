@@ -82,25 +82,27 @@ class FBPINNConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not present'):
             validate_fbpinn_problem(c)
 
-        # 3rd-order derivative rejects non-C^inf windows, allows smooth_sigmoid
-        c = PoissonConfig(shape='Interval', method='fbpinn', pde_expression='D(u,x,3) + 1')
-        c.fbpinn_settings.update(subdomains_x=3, window='cosine_sq')
-        with self.assertRaisesRegex(ValueError, 'smooth_sigmoid'):
-            validate_fbpinn_problem(c)
-        c.fbpinn_settings['window'] = 'cosine'
-        with self.assertRaisesRegex(ValueError, 'smooth_sigmoid'):
-            validate_fbpinn_problem(c)
-        c.fbpinn_settings['window'] = 'smooth_sigmoid'
-        validate_fbpinn_problem(c)
+        # 3rd/4th-order nested derivatives reject non-C^inf windows, allow smooth_sigmoid
+        for expr in ('D(D(D(u,x),x),x) + 1', 'laplace(laplace(u)) - 1', 'D(laplace(u),x) + 1'):
+            c = PoissonConfig(shape='Interval', method='fbpinn', pde_expression=expr)
+            c.fbpinn_settings.update(subdomains_x=3, window='cosine_sq')
+            with self.assertRaisesRegex(ValueError, 'smooth_sigmoid', msg=expr):
+                c.validate()
+            c.fbpinn_settings['window'] = 'cosine'
+            with self.assertRaisesRegex(ValueError, 'smooth_sigmoid', msg=expr):
+                c.validate()
+            c.fbpinn_settings['window'] = 'smooth_sigmoid'
+            c.validate()
 
-        # Unsupported loss/sampling/geometry rejected
+        # Unsupported loss/sampling/geometry rejected (including SpaceTime2D)
         c = PoissonConfig(shape='Interval', method='fbpinn', loss_formulation='integral')
         with self.assertRaisesRegex(ValueError, 'mean MSE'):
             validate_fbpinn_problem(c)
 
-        c = PoissonConfig(shape='Prepared2D', method='fbpinn')
-        with self.assertRaisesRegex(ValueError, 'built-in'):
-            validate_fbpinn_problem(c)
+        for bad_shape in ('Prepared2D', 'SpaceTime2D'):
+            c = PoissonConfig(shape=bad_shape, method='fbpinn')
+            with self.assertRaisesRegex(ValueError, 'built-in', msg=bad_shape):
+                validate_fbpinn_problem(c)
 
     def test_resource_accounting_scales_with_network_count(self):
         c1 = PoissonConfig(shape='Rectangle', method='baseline', layers=(16, 16))
@@ -438,6 +440,242 @@ class FBPINNMultiDomainAndCheckpointTests(unittest.TestCase):
         m_cpu.load_training_state(ckpt)
         pts = torch.linspace(0.0, 1.0, 21).unsqueeze(1)
         self.assertTrue(torch.allclose(m_gpu.predict(pts).cpu(), m_cpu.predict(pts), atol=1e-5))
+
+
+class FBPINNAndPoissonRegressionTests(unittest.TestCase):
+    def setUp(self):
+        torch.set_num_threads(1)
+
+    def test_nested_higher_order_bc_operators_and_stale_operator_ignored(self):
+        # Active Custom 3rd-order BC rejects cosine_sq and allows smooth_sigmoid
+        c = PoissonConfig(shape='Interval', method='fbpinn', pde_expression='laplace(u) + 1')
+        c.bc_types['left'] = 'Custom'
+        c.bc_operators['left'] = 'dn(laplace(u))'
+        c.fbpinn_settings.update(subdomains_x=3, window='cosine_sq')
+        with self.assertRaisesRegex(ValueError, 'smooth_sigmoid'):
+            c.validate()
+        c.fbpinn_settings['window'] = 'smooth_sigmoid'
+        c.validate()
+
+        # Stale bc_operators on a Dirichlet side must not reject cosine_sq
+        c.bc_types['left'] = 'Dirichlet'
+        c.fbpinn_settings['window'] = 'cosine_sq'
+        c.validate()
+
+    def test_progressive_sphere_obstacle_neumann_and_custom_bc(self):
+        for bc_kind, op in (('Neumann', ''), ('Custom', 'dn(u) + u')):
+            c = PoissonConfig(
+                shape='SphereObstacle3D', points=64, boundary_points=16, sampling='random',
+                seed=7, network_seed=7, layers=(8,), iterations=4, lr=0.005, method='fbpinn', device='cpu',
+            )
+            c.bc_types = {**dict.fromkeys(c.sides, 'Dirichlet'), 'sphere': bc_kind}
+            c.bc_values = {**dict.fromkeys(c.sides, 0.0), 'sphere': 0.5}
+            if op:
+                c.bc_operators = {'sphere': op}
+            c.fbpinn_settings.update(
+                subdomains_x=2, subdomains_y=1, subdomains_z=1, overlap=1.25,
+                schedule='progressive', schedule_axis='x', active_steps=2, freeze_completed=True,
+            )
+            model = build_pinn(c)
+            model.train(4, display_every=0)
+            pred = model.predict([[0.15, 0.5, 0.5], [0.85, 0.5, 0.5]])
+            self.assertEqual(tuple(pred.shape), (2, 1))
+            self.assertTrue(torch.isfinite(pred).all(), bc_kind)
+
+    def test_compact_window_membership_excludes_zero_window_edge_points(self):
+        # 8x8 grid with subdomains_t=4, overlap=1.5 hits exact compact edges t=0.1875, 0.3125, ...
+        c = PoissonConfig(
+            shape='SpaceTime1D', points=64, boundary_points=8, sampling='grid',
+            seed=7, network_seed=7, pde_preset='wave_1d', source=2.0,
+            layers=(8,), iterations=4, lr=0.005, method='fbpinn', device='cpu',
+        )
+        c.bc_targets = {'bottom': 'sin(pi*x)+0.5*sin(4*pi*x)'}
+        c.fbpinn_settings.update(
+            subdomains_x=1, subdomains_t=4, overlap=1.5, window='cosine_sq',
+            schedule='progressive', schedule_axis='t', active_steps=2, freeze_completed=True,
+        )
+        model = build_pinn(c)
+        w_raw = model.network.unnormalized_windows(model.collocation_point_sample)
+        for g in range(4):
+            mask = model._slice_pde_masks[g]
+            self.assertTrue((w_raw[mask, g] > 0.0).all(), f'slice {g} contains zero-window points')
+            self.assertEqual(int(mask.sum().item()), 16)
+
+        # Interval grid where slice 1 only touches points at |s|==1 must be rejected as empty
+        c_empty = PoissonConfig(
+            shape='Interval', points=2, boundary_points=2, sampling='grid',
+            seed=7, network_seed=7, layers=(8,), iterations=2, method='fbpinn', device='cpu',
+        )
+        c_empty.fbpinn_settings.update(
+            subdomains_x=3, overlap=1.5, window='cosine_sq',
+            schedule='progressive', schedule_axis='x', active_steps=1,
+        )
+        with self.assertRaisesRegex(ValueError, 'zero PDE collocation points'):
+            build_pinn(c_empty)
+
+    def test_missing_network_spec_and_subdomain_state_validation(self):
+        c = PoissonConfig(
+            shape='Interval', points=24, sampling='grid', seed=7, network_seed=7,
+            layers=(8,), iterations=6, lr=0.005, method='fbpinn', device='cpu',
+        )
+        c.fbpinn_settings.update(subdomains_x=4, multilevel=False, schedule='simultaneous')
+        model = build_pinn(c)
+        self.assertEqual(model.network._margam_spec['type'], 'fbpinn')
+        model.train(3, display_every=0)
+        ckpt = model.training_state()
+
+        # Omitting optional network_spec raises ValueError (not KeyError) in both loader and predictor
+        no_spec = deepcopy(ckpt)
+        no_spec.pop('network_spec')
+        with self.assertRaises(ValueError):
+            model.load_training_state(no_spec)
+        with self.assertRaises(ValueError):
+            prediction_model(c, no_spec)
+
+        # Simultaneous checkpoint tampered to all-inactive in both metadata and buffer is rejected
+        tampered_inactive = deepcopy(ckpt)
+        tampered_inactive['fbpinn']['subdomain_state'] = [STATE_INACTIVE] * 4
+        tampered_inactive['network']['subdomain_state'] = torch.zeros(4, dtype=torch.int64)
+        before_weights = deepcopy(model.network.state_dict())
+        with self.assertRaisesRegex(ValueError, 'disagree with the configured schedule'):
+            model.load_training_state(tampered_inactive)
+        for k, v in before_weights.items():
+            self.assertTrue(torch.equal(model.network.state_dict()[k], v))
+
+        # Invalid subdomain_state values (e.g. 99) rejected by CheckpointPredictor and load_state_dict without mutation
+        bad_buf = deepcopy(ckpt)
+        bad_buf['network']['subdomain_state'] = torch.tensor([99, 1, 1, 1], dtype=torch.int64)
+        with self.assertRaises(ValueError):
+            prediction_model(c, bad_buf)
+        with self.assertRaises(ValueError):
+            model.network.load_state_dict(bad_buf['network'])
+        self.assertEqual(model.network.subdomain_state.tolist(), [STATE_ACTIVE] * 4)
+
+    def test_run_document_fbpinn_metadata_validation(self):
+        from margam.ui.run_document import validate_run
+
+        c = PoissonConfig(
+            shape='Interval', points=16, sampling='grid', seed=7, network_seed=7,
+            layers=(8,), iterations=4, lr=0.005, method='fbpinn', device='cpu',
+        )
+        c.fbpinn_settings.update(subdomains_x=4)
+        model = build_pinn(c)
+        model.train(2, display_every=0)
+        ckpt = model.training_state()
+        archive = dict(
+            format='margam-run',
+            version=4,
+            model=dict(format='margam-model', version=36, config=asdict(c), nodes=[], wires=[]),
+            result=dict(outputs={}, steps=2, cancelled=False, device='cpu'),
+            monitors={},
+            checkpoint=ckpt,
+            owned_files={},
+        )
+        validate_run(archive)
+
+        bad_bool = deepcopy(archive)
+        bad_bool['checkpoint']['fbpinn']['version'] = True
+        with self.assertRaises(ValueError):
+            validate_run(bad_bool)
+
+        bad_len = deepcopy(archive)
+        bad_len['checkpoint']['fbpinn']['subdomain_state'] = [STATE_ACTIVE, STATE_ACTIVE]
+        with self.assertRaises(ValueError):
+            validate_run(bad_len)
+
+    def test_poisson_sphere_imported_normals_and_parametric_decorrelation(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import numpy as np
+        from margam.templates.poisson import sample_problem
+
+        # Imported off-sphere CSV without normals raises ValueError (never KeyError)
+        with TemporaryDirectory() as td:
+            off_csv = Path(td) / 'off_sphere.csv'
+            off_csv.write_text('x,y,z\n0.1,0.1,0.1\n0.2,0.2,0.2\n', encoding='utf-8')
+            c_off = PoissonConfig(shape='SphereObstacle3D', points=32, boundary_points=8, sampling='random', device='cpu')
+            c_off.bc_types = {**dict.fromkeys(c_off.sides, 'Dirichlet'), 'sphere': 'Neumann'}
+            c_off.boundary_data = {'sphere': {'path': str(off_csv), 'coordinates': 'x,y,z', 'normals': '', 'values': ''}}
+            with self.assertRaisesRegex(ValueError, 'off-sphere'):
+                build_pinn(c_off)
+
+            on_csv = Path(td) / 'on_sphere.csv'
+            on_csv.write_text('x,y,z\n0.7,0.5,0.5\n0.3,0.5,0.5\n', encoding='utf-8')
+            c_on = PoissonConfig(shape='SphereObstacle3D', points=32, boundary_points=8, sampling='random', device='cpu')
+            c_on.bc_types = {**dict.fromkeys(c_on.sides, 'Dirichlet'), 'sphere': 'Neumann'}
+            c_on.boundary_data = {'sphere': {'path': str(on_csv), 'coordinates': 'x,y,z', 'normals': '', 'values': ''}}
+            build_pinn(c_on).train(1, display_every=0)
+
+        # Sphere parametric sampling must decorrelate y and parameter axis
+        c_par = PoissonConfig(
+            shape='SphereObstacle3D', points=64, boundary_points=64, sampling='random',
+            parametric_axes=({'name': 'mu', 'min': 1.0, 'max': 5.0, 'default': 2.0},),
+            pde_expression='mu * laplace(u)',
+        )
+        _, b = sample_problem(c_par)
+        arr = np.asarray(b['sphere'], dtype=float)
+        corr = float(np.corrcoef(arr[:, 1], arr[:, 3])[0, 1])
+        self.assertLess(abs(corr), 0.5)
+
+    def test_parametric_custom_physics_and_3d_rar_grid_budget(self):
+        from margam.components.adaptive_sampling import sampling_defaults
+        from margam.templates.poisson import has_custom_physics, make_poisson_reference
+
+        c_par = PoissonConfig(
+            shape='Rectangle',
+            parametric_axes=({'name': 'mu', 'min': 0.5, 'max': 2.0, 'default': 1.0},),
+        )
+        self.assertTrue(has_custom_physics(c_par))
+        with self.assertRaisesRegex(ValueError, 'Preset references'):
+            make_poisson_reference(c_par)
+
+        # Box3D grid with points=100 yields 4^3 = 64 interior points -> RAR maximum=80 valid, 60 invalid
+        c_rar = PoissonConfig(
+            shape='Box3D', points=100, boundary_points=8, sampling='grid',
+            adaptive_sampling={**sampling_defaults('rar'), 'maximum': 80},
+        )
+        c_rar.bc_types = dict.fromkeys(c_rar.sides, 'Dirichlet')
+        c_rar.bc_values = dict.fromkeys(c_rar.sides, 0.0)
+        c_rar.validate()
+
+        c_rar.adaptive_sampling['maximum'] = 60
+        with self.assertRaisesRegex(ValueError, 'RAR maximum'):
+            c_rar.validate()
+
+    def test_pinn_load_training_state_atomic_rollback_on_target_failure(self):
+        from margam.components.adaptive_sampling import sampling_defaults
+
+        c = PoissonConfig(
+            shape='Interval', points=16, sampling='grid', seed=7, network_seed=7,
+            layers=(8,), iterations=4, lr=0.005, method='baseline', device='cpu',
+            adaptive_sampling={**sampling_defaults('rar'), 'interval': 2, 'candidates': 32, 'batch': 4, 'maximum': 32},
+        )
+        m1 = build_pinn(c)
+        m1.train(3, display_every=0)
+        ckpt = m1.training_state()
+
+        m2 = build_pinn(c)
+        m2.train(1, display_every=0)
+        before_net = deepcopy(m2.network.state_dict())
+        before_pts = m2.collocation_point_sample.clone()
+        before_labels = m2.collocation_point_labels.clone()
+        before_iter = m2.iter
+
+        orig_target = m2._target
+        def boom(*args, **kwargs):
+            raise RuntimeError('simulated target evaluation failure')
+        m2._target = boom
+        try:
+            with self.assertRaisesRegex(RuntimeError, 'simulated target'):
+                m2.load_training_state(ckpt)
+        finally:
+            m2._target = orig_target
+
+        self.assertEqual(m2.iter, before_iter)
+        self.assertTrue(torch.equal(m2.collocation_point_sample, before_pts))
+        self.assertTrue(torch.equal(m2.collocation_point_labels, before_labels))
+        for k, v in before_net.items():
+            self.assertTrue(torch.equal(m2.network.state_dict()[k], v))
 
 
 if __name__ == '__main__':

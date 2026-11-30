@@ -97,14 +97,14 @@ $$u_\theta(\mathbf{x}) = \frac{1}{2}\Big(\mathcal{N}_{\theta_0}(\mathbf{x}) + u_
 
 ## Supported scope and explicit rejections
 
-- **Supported**: Built-in `Interval`, `Rectangle`, `SpaceTime1D`, `SpaceTime2D`,
+- **Supported**: Built-in `Interval`, `Rectangle`, `SpaceTime1D`,
   `Box3D`, `SpaceTime3D`, `SphereObstacle3D`, steady 2D incompressible flow
   (`Rectangle`), continuous `parametric_axes`, all built-in pointwise base
   architectures, mean MSE loss with per-constraint `bc_weights`, CPU and CUDA,
   `SolutionExplorerWindow` (1D/2D/3D/transient/parametric), ParaView and CSV
   export, and `margam.research` Python scripts.
 - **Explicitly rejected**: `Prepared2D`/Jorvik imported geometries, imported
-  training datasets, `Channel2D`/`ChannelTime2D`/paper-case suites, KdV,
+  training datasets, `SpaceTime2D`/`Channel2D`/`ChannelTime2D`/paper-case suites, KdV,
   adaptive samplers (`rar`, `importance`), `integral` loss formulation,
   `multilevel=True` combined with `schedule='progressive'` or a single
   subdomain, `schedule='progressive'` without at least 2 slices on the target

@@ -14,7 +14,6 @@ SUPPORTED_SHAPES = (
     'Interval',
     'Rectangle',
     'SpaceTime1D',
-    'SpaceTime2D',
     'Box3D',
     'SpaceTime3D',
     'SphereObstacle3D',
@@ -116,24 +115,29 @@ def _expression_max_derivative_order(text):
         tree = ast.parse(text, mode='eval')
     except SyntaxError:
         return 0
-    max_order = 0
-    for node in ast.walk(tree):
+
+    def _node_order(node):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id == 'laplace':
-                max_order = max(max_order, 2)
-            elif node.func.id == 'dn':
-                max_order = max(max_order, 1)
-            elif node.func.id == 'D':
-                order = 1
+            name = node.func.id
+            arg_order = _node_order(node.args[0]) if node.args else 0
+            if name == 'laplace':
+                return arg_order + 2
+            if name == 'dn':
+                return arg_order + 1
+            if name == 'D':
+                step = 1
                 if len(node.args) >= 3 and isinstance(node.args[2], ast.Constant) and type(node.args[2].value) is int:
-                    order = node.args[2].value
-                max_order = max(max_order, order)
-    return max_order
+                    step = node.args[2].value
+                return arg_order + step
+            return max((_node_order(arg) for arg in node.args), default=0)
+        return max((_node_order(child) for child in ast.iter_child_nodes(node)), default=0)
+
+    return _node_order(tree.body)
 
 
 def _max_problem_derivative_order(config):
-    if config.pde_preset in ('kdv_1d', 'ks_1d'):
-        return 4 if config.pde_preset == 'ks_1d' else 3
+    if config.pde_preset == 'kdv_1d':
+        return 3
     order = _expression_max_derivative_order(config.pde_expression)
     if config.physics == 'incompressible_2d':
         for expr in config.flow_residuals:
@@ -143,15 +147,19 @@ def _max_problem_derivative_order(config):
                 if spec.get('type') == 'Custom':
                     order = max(order, _expression_max_derivative_order(spec.get('operator', '')))
     else:
-        for expr in config.bc_operators.values():
-            order = max(order, _expression_max_derivative_order(expr))
+        bc_types = getattr(config, 'bc_types', {})
+        sides = getattr(config, 'sides', None)
+        active_sides = set(sides) if sides is not None else set(config.bc_operators)
+        for side, expr in config.bc_operators.items():
+            if side in active_sides and bc_types.get(side) == 'Custom':
+                order = max(order, _expression_max_derivative_order(expr))
     return order
 
 
 def validate_fbpinn_problem(config):
     validate_fbpinn_settings(config.fbpinn_settings)
     if config.shape not in SUPPORTED_SHAPES:
-        raise ValueError('FBPINN supports built-in interval, rectangle, 1D/2D/3D space–time, 3D box and sphere-obstacle domains.')
+        raise ValueError('FBPINN supports built-in interval, rectangle, 1D/3D space–time, 3D box and sphere-obstacle domains.')
     if config.physics not in ('scalar', 'incompressible_2d') or config.is_paper_case or config.pde_preset == 'kdv_1d':
         raise ValueError('FBPINN supports scalar PDEs and steady 2D rectangular incompressible flow; paper cases and KdV are not supported.')
     if config.physics == 'incompressible_2d' and config.shape != 'Rectangle':
