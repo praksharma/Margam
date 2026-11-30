@@ -127,6 +127,63 @@ def from_output_result(
     )
 
 
+def _build_lazy_checkpoint_model(config, checkpoint):
+    """Create a thread-safe lazy CPU/dtype-aware prediction wrapper around a checkpoint."""
+    if checkpoint is None or config is None:
+        return None
+    from copy import deepcopy
+    import threading
+
+    lock = threading.Lock()
+
+    class _LazyCheckpointModel:
+        def __init__(self):
+            self._model = None
+
+        def _ensure(self):
+            with lock:
+                if self._model is None:
+                    import torch
+                    from ..components.prediction import prediction_model
+
+                    cfg = deepcopy(config)
+                    if str(getattr(cfg, "device", "cpu")).startswith("cuda") and not torch.cuda.is_available():
+                        cfg.device = "cpu"
+                    weights = checkpoint.get("network")
+                    ckpt_dtype = (
+                        next(
+                            (
+                                v.dtype
+                                for v in weights.values()
+                                if isinstance(v, torch.Tensor) and v.is_floating_point()
+                            ),
+                            None,
+                        )
+                        if isinstance(weights, dict)
+                        else None
+                    )
+                    prev_dtype = torch.get_default_dtype()
+                    try:
+                        if ckpt_dtype is not None and ckpt_dtype != prev_dtype:
+                            torch.set_default_dtype(ckpt_dtype)
+                        self._model = prediction_model(cfg, checkpoint)
+                    finally:
+                        if ckpt_dtype is not None and torch.get_default_dtype() != prev_dtype:
+                            torch.set_default_dtype(prev_dtype)
+                return self._model
+
+        @property
+        def dtype(self):
+            return self._ensure().dtype
+
+        def predict(self, points):
+            model = self._ensure()
+            with lock:
+                return model.predict(points)
+
+    return _LazyCheckpointModel()
+
+
 def from_run_archive(path: str | Path) -> dict[str, SolutionDataset]:
     """Safely load all prediction/comparison outputs from a ``.margam-run.pt`` archive."""
     from ..ui.run_document import load_run
@@ -138,26 +195,7 @@ def from_run_archive(path: str | Path) -> dict[str, SolutionDataset]:
     outputs = archive.get("result", {}).get("outputs", {})
     live_model = None
     if archive.get("checkpoint") is not None and getattr(config, "parametric_axes", ()):
-        checkpoint = archive["checkpoint"]
-
-        class _LazyCheckpointModel:
-            def __init__(self):
-                self._model = None
-
-            def _ensure(self):
-                if self._model is None:
-                    from ..components.prediction import prediction_model
-                    self._model = prediction_model(config, checkpoint)
-                return self._model
-
-            @property
-            def dtype(self):
-                return self._ensure().dtype
-
-            def predict(self, points):
-                return self._ensure().predict(points)
-
-        live_model = _LazyCheckpointModel()
+        live_model = _build_lazy_checkpoint_model(config, archive["checkpoint"])
 
     datasets: dict[str, SolutionDataset] = {}
     for identifier, payload in outputs.items():
@@ -224,6 +262,7 @@ def _load_npz(path: Path) -> SolutionDataset:
 
     # Case 1: explicit 'points' (N, D) array
     coord_names: list[str] = []
+    grid_shape: tuple[int, ...] | None = None
     if "points" in arrays and arrays["points"].ndim == 2:
         pts = arrays["points"].astype(np.float64)
         if "coordinate_names" in arrays:
@@ -243,7 +282,8 @@ def _load_npz(path: Path) -> SolutionDataset:
         if not cols:
             raise ValueError("NPZ file must contain a 'points' array or coordinate arrays ('x', 'y', 'z', 't').")
         # If coordinate arrays are 1D axes of a regular meshgrid, expand when axes differ in length
-        # OR when candidate field arrays match the Cartesian product shape (including square/cubic grids).
+        # OR when candidate field arrays match the Cartesian product shape (including square/cubic grids),
+        # while preserving packed (N, C) matrices on paired 1D coordinate columns.
         lengths = tuple(int(c.size) for c in cols)
         expand_grid = False
         if all(c.ndim == 1 for c in cols) and len(cols) > 1:
@@ -257,16 +297,17 @@ def _load_npz(path: Path) -> SolutionDataset:
                 for k, arr in arrays.items():
                     if k in used or arr.dtype.kind not in ("f", "i", "u"):
                         continue
-                    if arr.shape == lengths and (len(cols) >= 3 or k not in packed_keys):
+                    if arr.ndim == len(cols) and arr.shape == lengths and (len(cols) >= 3 or k not in packed_keys):
                         expand_grid = True
                         break
                     if arr.ndim == len(cols) + 1 and arr.shape[: len(cols)] == lengths:
                         expand_grid = True
                         break
-                    if prod_len != single_len and arr.size == prod_len:
+                    if arr.ndim == 1 and prod_len != single_len and arr.size == prod_len:
                         expand_grid = True
                         break
         if expand_grid:
+            grid_shape = lengths
             mesh = np.meshgrid(*cols, indexing="ij")
             pts = np.column_stack([m.reshape(-1) for m in mesh])
         else:
@@ -275,10 +316,40 @@ def _load_npz(path: Path) -> SolutionDataset:
     n = len(pts)
     fields: dict[str, np.ndarray] = {}
     references: dict[str, np.ndarray] = {}
+
+    def _unpack_matrix(key: str, mat: np.ndarray):
+        ncols = mat.shape[1]
+        default_names = (
+            ("u", "v", "w", "p")
+            if ncols == 4
+            else ("u", "v", "p")
+            if ncols == 3
+            else tuple(f"f{i}" for i in range(ncols))
+        )
+        if key in ("values", "pred", "prediction", "fields"):
+            for idx in range(ncols):
+                fields[default_names[idx] if idx < len(default_names) else f"f{idx}"] = mat[:, idx].astype(np.float64)
+        elif key in ("reference", "ref", "truth"):
+            for idx in range(ncols):
+                references[default_names[idx] if idx < len(default_names) else f"f{idx}"] = mat[:, idx].astype(np.float64)
+        elif key.startswith("ref_") or key.startswith("ref "):
+            stem = key[4:].strip()
+            for idx in range(ncols):
+                references[f"{stem}_{idx}"] = mat[:, idx].astype(np.float64)
+        elif key.endswith("_ref"):
+            stem = key[:-4]
+            for idx in range(ncols):
+                references[f"{stem}_{idx}"] = mat[:, idx].astype(np.float64)
+        elif not key.startswith("error"):
+            for idx in range(ncols):
+                fields[f"{key}_{idx}"] = mat[:, idx].astype(np.float64)
+
     for k, arr in arrays.items():
         if k in used or arr.dtype.kind not in ("f", "i", "u"):
             continue
-        if arr.size == n:
+        if grid_shape is not None and arr.ndim == len(grid_shape) + 1 and arr.shape[: len(grid_shape)] == grid_shape:
+            _unpack_matrix(k, arr.reshape(n, arr.shape[-1]))
+        elif arr.size == n:
             flat = arr.astype(np.float64).reshape(-1)
             if k.startswith("ref_"):
                 references[k[4:]] = flat
@@ -289,14 +360,8 @@ def _load_npz(path: Path) -> SolutionDataset:
             elif not k.startswith("error"):
                 fields[k] = flat
         elif arr.ndim == 2 and arr.shape[0] == n:
-            if k in ("values", "pred", "prediction", "fields"):
-                default_names = ("u", "v", "w", "p") if arr.shape[1] == 4 else ("u", "v", "p") if arr.shape[1] == 3 else tuple(f"f{i}" for i in range(arr.shape[1]))
-                for idx in range(arr.shape[1]):
-                    fields[default_names[idx] if idx < len(default_names) else f"f{idx}"] = arr[:, idx].astype(np.float64)
-            elif k in ("reference", "ref", "truth"):
-                default_names = ("u", "v", "w", "p") if arr.shape[1] == 4 else ("u", "v", "p") if arr.shape[1] == 3 else tuple(f"f{i}" for i in range(arr.shape[1]))
-                for idx in range(arr.shape[1]):
-                    references[default_names[idx] if idx < len(default_names) else f"f{idx}"] = arr[:, idx].astype(np.float64)
+            if k in ("values", "pred", "prediction", "fields", "reference", "ref", "truth"):
+                _unpack_matrix(k, arr)
 
     if not fields:
         raise ValueError("NPZ file contains no field arrays matching the coordinate point count.")
@@ -312,39 +377,39 @@ def _load_npz(path: Path) -> SolutionDataset:
 
 
 def _load_csv(path: Path) -> SolutionDataset:
-    with path.open("r", encoding="utf-8", newline="") as handle:
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
         if not reader.fieldnames:
             raise ValueError("CSV file has no header row.")
-        headers = [h.strip() for h in reader.fieldnames if h is not None]
+        header_pairs = [(raw, raw.strip()) for raw in reader.fieldnames if raw is not None and raw.strip()]
         raw_rows = list(reader)
     if not raw_rows:
         raise ValueError("CSV file contains no data rows.")
 
-    coord_candidates = [h for h in headers if h.lower() in ("x", "y", "z", "t")]
+    coord_candidates = [(raw, clean) for raw, clean in header_pairs if clean.lower() in ("x", "y", "z", "t")]
     if not coord_candidates:
         raise ValueError("CSV file must include at least one coordinate column (x, y, z, or t).")
-    coord_names = tuple(c.lower() for c in coord_candidates)
+    coord_names = tuple(clean.lower() for _, clean in coord_candidates)
     n = len(raw_rows)
     pts = np.empty((n, len(coord_candidates)), dtype=np.float64)
-    for col_i, h in enumerate(coord_candidates):
-        pts[:, col_i] = [float(r[h]) for r in raw_rows]
+    for col_i, (raw, _) in enumerate(coord_candidates):
+        pts[:, col_i] = [float(r[raw]) for r in raw_rows]
 
     fields: dict[str, np.ndarray] = {}
     references: dict[str, np.ndarray] = {}
     point_ids = None
-    skip = set(coord_candidates)
-    for h in headers:
-        if h in skip:
+    skip = {raw for raw, _ in coord_candidates}
+    for raw, h in header_pairs:
+        if raw in skip:
             continue
         low = h.lower()
         if low in ("point_id", "id"):
-            point_ids = [r[h] for r in raw_rows]
+            point_ids = [r[raw] for r in raw_rows]
             continue
         if low.startswith("error ") or low.startswith("error_"):
             continue
         try:
-            vals = np.asarray([float(r[h]) for r in raw_rows], dtype=np.float64)
+            vals = np.asarray([float(r[raw]) for r in raw_rows], dtype=np.float64)
         except ValueError:
             continue
         if low.startswith("ref "):
@@ -385,20 +450,28 @@ def _load_netcdf(path: Path) -> SolutionDataset:
         first = ds[data_vars[0]]
         # Broadcast coordinate arrays against the primary field's dims
         coord_arrays = []
+        used_coord_names = []
         for c in coord_vars:
             arr = ds[c]
             if arr.dims == first.dims:
                 coord_arrays.append(np.asarray(arr.values, dtype=np.float64).reshape(-1))
+                used_coord_names.append(c)
             elif set(arr.dims) <= set(first.dims):
                 broadcast = arr.broadcast_like(first)
                 coord_arrays.append(np.asarray(broadcast.values, dtype=np.float64).reshape(-1))
+                used_coord_names.append(c)
+        if not coord_arrays:
+            raise ValueError("NetCDF coordinates do not align with primary field dimensions.")
         pts = np.column_stack(coord_arrays)
         n = len(pts)
         fields = {}
         references = {}
         for v in data_vars:
-            arr = np.asarray(ds[v].values, dtype=np.float64)
-            if arr.size == n:
+            var = ds[v]
+            if set(var.dims) == set(first.dims) and var.dims != first.dims:
+                var = var.transpose(*first.dims)
+            arr = np.asarray(var.values, dtype=np.float64)
+            if arr.size == n and (var.dims == first.dims or var.ndim == 1):
                 if v.startswith("ref_"):
                     references[v[4:]] = arr.reshape(-1)
                 else:
@@ -407,7 +480,7 @@ def _load_netcdf(path: Path) -> SolutionDataset:
             raise ValueError("NetCDF dataset contains no fields matching coordinate dimensions.")
         return SolutionDataset(
             points=pts,
-            coordinate_names=tuple(coord_vars[: pts.shape[1]]),
+            coordinate_names=tuple(used_coord_names),
             fields=fields,
             references=references,
             title=path.name,

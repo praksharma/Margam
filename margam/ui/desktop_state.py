@@ -113,6 +113,11 @@ class DesktopState:
     def close(self):
         self.timer.stop()
         w=self.window
+        if not getattr(self,'_disconnected',False):
+            for signal in (w.undo_stack.indexChanged,w.undo_stack.cleanChanged):
+                try:signal.disconnect(self.queue)
+                except (RuntimeError,TypeError):pass
+            self._disconnected=True
         self.settings.setValue('geometry',w.saveGeometry());self.settings.setValue('layout',w.saveState())
         self.settings.setValue('theme',theme_name())
         tree=w.library.tree

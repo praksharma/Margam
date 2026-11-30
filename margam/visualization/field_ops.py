@@ -162,12 +162,12 @@ def compute_streamlines_2d(
     def sample_vel(px: float, py: float) -> tuple[float, float] | None:
         if not (xmin <= px <= xmax and ymin <= py <= ymax):
             return None
-        fx = (px - xmin) / dx_span * (nx - 1)
-        fy = (py - ymin) / dy_span * (ny - 1)
-        ix = min(nx - 2, max(0, int(fx)))
-        iy = min(ny - 2, max(0, int(fy)))
-        tx = fx - ix
-        ty = fy - iy
+        ix = min(nx - 2, max(0, int(np.searchsorted(xs, px, side="right")) - 1))
+        iy = min(ny - 2, max(0, int(np.searchsorted(ys, py, side="right")) - 1))
+        dx_cell = float(xs[ix + 1] - xs[ix])
+        dy_cell = float(ys[iy + 1] - ys[iy])
+        tx = (px - float(xs[ix])) / dx_cell if dx_cell > 0.0 else 0.0
+        ty = (py - float(ys[iy])) / dy_cell if dy_cell > 0.0 else 0.0
         u00, u10, u01, u11 = vx[iy, ix], vx[iy, ix + 1], vx[iy + 1, ix], vx[iy + 1, ix + 1]
         v00, v10, v01, v11 = vy[iy, ix], vy[iy, ix + 1], vy[iy + 1, ix], vy[iy + 1, ix + 1]
         if not (

@@ -770,7 +770,7 @@ class Window(BlockLabels,InverseActions,CanvasTools,RecentModels,DeviceSettings,
         return True
 
     def update_clipboard_actions(self):
-        if not hasattr(self,'copy_action'):return
+        if not isValid(self) or not hasattr(self,'copy_action') or not isValid(self.scene):return
         selected=any(node.isSelected() for node in self.scene.nodes())
         locked=self.is_running() or self.scene.locked
         self.copy_action.setEnabled(selected)
@@ -3195,6 +3195,8 @@ class Window(BlockLabels,InverseActions,CanvasTools,RecentModels,DeviceSettings,
         win=getattr(self,'solution_explorer_window',None)
         if win is None or not isValid(win):
             win=SolutionExplorerWindow(owner=self);self.solution_explorer_window=win
+        else:
+            win._clear_close_pending()
         if dataset is not None:
             win.set_dataset(dataset)
         else:
@@ -3328,9 +3330,26 @@ class Window(BlockLabels,InverseActions,CanvasTools,RecentModels,DeviceSettings,
         self.scene.update()
         for widget in self.findChildren(QWidget):widget.update()
 
+    def _resume_close_after_explorer(self):
+        explorer=getattr(self,'_closing_explorer_hooked',None)
+        self._closing_explorer_hooked=None
+        if explorer is not None and isValid(explorer):
+            try:explorer.closed.disconnect(self._resume_close_after_explorer)
+            except (RuntimeError,TypeError):pass
+        if getattr(self,'_closing',False) and isValid(self):
+            QTimer.singleShot(0,self.close)
+
     def closeEvent(self,event):
         if self.is_running():
             self._closing=True;self.cancel_training();event.ignore();return
+        explorer=getattr(self,'solution_explorer_window',None)
+        if explorer is not None and isValid(explorer) and explorer.is_evaluating():
+            if not explorer.close():
+                self._closing=True
+                if getattr(self,'_closing_explorer_hooked',None) is not explorer:
+                    self._closing_explorer_hooked=explorer
+                    explorer.closed.connect(self._resume_close_after_explorer)
+                event.ignore();return
         if not self.confirm_discard():
             self._closing=False;event.ignore();return
         if getattr(self,'resource_probe_dialog',None) is not None:self.resource_probe_dialog.shutdown_review()
@@ -3343,10 +3362,14 @@ class Window(BlockLabels,InverseActions,CanvasTools,RecentModels,DeviceSettings,
         self.automation_server.shutdown()
         if getattr(self,'validation_report_dialog',None) is not None:self.validation_report_dialog.detach()
         if getattr(self,'project_data_dialog',None) is not None:self.project_data_dialog.detach()
-        if getattr(self,'solution_explorer_window',None) is not None and isValid(self.solution_explorer_window):
-            self.solution_explorer_window.close()
+        if explorer is not None and isValid(explorer):
+            explorer.close()
         self.project_workspace.close()
         if self.desktop_state is not None:self.desktop_state.close()
+        if not getattr(self,'_clipboard_disconnected',False):
+            try:QApplication.clipboard().dataChanged.disconnect(self.update_clipboard_actions)
+            except (RuntimeError,TypeError):pass
+            self._clipboard_disconnected=True
         if not getattr(self,'_selection_disconnected',False):
             self.scene.selectionChanged.disconnect(self.selection_changed)
             self._selection_disconnected=True
