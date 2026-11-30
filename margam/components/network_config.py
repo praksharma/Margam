@@ -66,8 +66,22 @@ def network_options(kind,options):
             valid=isinstance(rows,(list,tuple)) and 1<=len(rows)<=16 and all(type(v) in ((int,) if option_kind=='int' else (int,float)) and math.isfinite(v) and spec['minimum']<=v<=spec['maximum'] for v in rows)
         if not valid:raise ValueError('Invalid network setting: '+spec['label'])
     if kind=='affine_fourier':
+        import ast, re
         from .affine_inputs import affine_map
-        affine_map(result['input_transform'],('x','y','t'))
+        text=result['input_transform']
+        coords=['x','y','z','t']
+        reserved={'u','v','w','p','c','nu','nx','ny','nz','D','dn','laplace','sin','cos','exp','tanh','sqrt','abs'}
+        if text.strip():
+            extras=[]
+            for part in text.split(';'):
+                try:tree=ast.parse(part.strip(),mode='eval')
+                except SyntaxError:break
+                for node in ast.walk(tree):
+                    if isinstance(node,ast.Name) and node.id not in ('pi',*coords) and node.id not in extras:
+                        if re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,31}',node.id) and node.id not in reserved:
+                            extras.append(node.id)
+            if len(extras)<=4:coords.extend(extras)
+        affine_map(text,tuple(coords))
     if kind=='multiscale_fourier' and len(result['scales'])>4:raise ValueError('Use at most four Gaussian scales.')
     return result
 

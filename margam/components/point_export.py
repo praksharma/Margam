@@ -36,12 +36,27 @@ def point_document(grid,time=None):
     return ET.ElementTree(root)
 
 
+def _project_steady_parametric(data):
+    """Strip trailing parametric axes for steady VTU exports after verifying finiteness."""
+    config=data.get('config')
+    if not getattr(config,'parametric_axes',()):return data
+    st_dim=len(getattr(config,'spatial_time_bounds',config.bounds)[0])
+    full_dim=len(config.bounds[0])
+    try:points=np.asarray(data['points'],dtype=float)
+    except (KeyError,TypeError,ValueError):return data
+    if points.ndim==2 and points.shape[1]==full_dim and full_dim>st_dim:
+        if not np.isfinite(points).all():raise ValueError('VTU point export requires finite spatial 1D/2D/3D points and matching fields.')
+        return dict(data,points=points[:,:st_dim].tolist())
+    return data
+
+
 def export_vtu(path,data):
     from .paraview_export import _write,_reference_arrays
     path=Path(path)
     if path.suffix.lower()!='.vtu':raise ValueError('A point cloud needs a .vtu filename.')
     if getattr(data.get('config'),'is_time_dependent',False):raise ValueError('Use a PVD collection for space–time predictions.')
-    _write(path,_reference_arrays(point_document(point_grid(data)),data));return path
+    projected=_project_steady_parametric(data)
+    _write(path,_reference_arrays(point_document(point_grid(projected)),projected));return path
 
 
 def _all_int64_ids(ids):
@@ -86,25 +101,29 @@ def export_supplied(path,data):
     from .evaluation_data import _time_tolerance
     from .prepared_data import cluster_1d
     config=data['config'];path=Path(path)
+    st_dim=len(getattr(config,'spatial_time_bounds',config.bounds)[0])
+    full_dim=len(config.bounds[0])
     if not config.is_time_dependent:
         if path.suffix.lower()!='.vtu':raise ValueError('Supplied spatial points need a .vtu filename.')
-        _write(path,supplied_document(data));return path
+        _write(path,supplied_document(_project_steady_parametric(data)));return path
     if path.suffix.lower()!='.pvd':raise ValueError('A time series needs a .pvd filename.')
     try:
         points=np.asarray(data['points'],dtype=float)
     except (KeyError,TypeError,ValueError) as error:
-        raise ValueError('VTU point export requires finite spatial 1D/2D points and matching fields.') from error
-    if points.ndim!=2 or points.shape[1]<2 or not len(points) or not np.isfinite(points).all():
-        raise ValueError('VTU point export requires finite spatial 1D/2D points and matching fields.')
+        raise ValueError('VTU point export requires finite spatial 1D/2D/3D points and matching fields.') from error
+    if points.ndim!=2 or points.shape[1] not in (st_dim,full_dim) or st_dim<2 or not len(points) or not np.isfinite(points).all():
+        raise ValueError('VTU point export requires finite spatial 1D/2D/3D points and matching fields.')
     all_ids=data.get('point_ids')
     emit_numeric=_all_int64_ids(all_ids) if all_ids is not None else False
-    times=points[:,-1]
+    time_col=st_dim-1
+    spatial_dim=st_dim-1
+    times=points[:,time_col]
     clusters=cluster_1d(times,_time_tolerance(times))
     frames=[]
     for cluster_id in range(int(clusters.max())+1):
         indices=np.flatnonzero(clusters==cluster_id).tolist()
         time=float(times[indices[0]])
-        frame=dict(points=points[indices,:-1].tolist(),values=[data['values'][i] for i in indices],fields=data.get('fields',['u']),source_rows=indices,_emit_numeric_id=emit_numeric)
+        frame=dict(points=points[indices,:spatial_dim].tolist(),values=[data['values'][i] for i in indices],fields=data.get('fields',['u']),source_rows=indices,_emit_numeric_id=emit_numeric)
         for key in ('point_ids','reference'):
             if data.get(key) is not None:frame[key]=[data[key][i] for i in indices]
         frames.append((time,frame))

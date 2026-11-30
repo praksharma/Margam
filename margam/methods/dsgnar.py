@@ -347,6 +347,7 @@ class DSGNARPINN(PINN):
         return state
 
     def load_training_state(self,state):
+        self._require_compiled()
         from ..components.dsgnar_state import validate_state
         payload=validate_state(state,self.settings,self.initial_weights,self.configuration)
         super().load_training_state({key:value for key,value in state.items() if key!='dsgnar'})

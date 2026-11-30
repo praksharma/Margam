@@ -158,6 +158,16 @@ def _compute_face_normals(verts: np.ndarray, faces: np.ndarray) -> np.ndarray:
     return np.divide(normals, np.maximum(norms, 1e-12))
 
 
+def _subsample_indices(n: int, step: int) -> np.ndarray:
+    """Stride-subsample ``0..n-1`` while always retaining the upper boundary index ``n - 1``."""
+    if step <= 1 or n <= 2:
+        return np.arange(n, dtype=np.int64)
+    idx = np.arange(0, n, step, dtype=np.int64)
+    if idx[-1] != n - 1:
+        idx = np.append(idx, n - 1)
+    return idx
+
+
 def build_heightfield_mesh(
     xs: np.ndarray,
     ys: np.ndarray,
@@ -178,9 +188,11 @@ def build_heightfield_mesh(
     ny, nx = z.shape
     sx = max(1, nx // max_dim)
     sy = max(1, ny // max_dim)
-    xs_s = xs[::sx]
-    ys_s = ys[::sy]
-    z_s = z[::sy, ::sx]
+    ix = _subsample_indices(nx, sx)
+    iy = _subsample_indices(ny, sy)
+    xs_s = xs[ix]
+    ys_s = ys[iy]
+    z_s = z[np.ix_(iy, ix)]
     ny_s, nx_s = z_s.shape
 
     rgba, eff_lo, eff_hi = map_scalars_to_rgba(
@@ -192,9 +204,17 @@ def build_heightfield_mesh(
     cy = 0.5 * (ys_s[0] + ys_s[-1])
     nx_norm = (gx - cx) * (2.0 / span)
     ny_norm = (gy - cy) * (2.0 / span)
-    z_mid = 0.5 * (eff_lo + eff_hi)
-    z_half = max(0.5 * (eff_hi - eff_lo), 1e-9)
-    nz_norm = np.where(np.isfinite(z_s), ((z_s - z_mid) / z_half) * float(warp_scale), 0.0)
+    if log_scale:
+        z_work = np.where(np.isfinite(z_s), np.log10(np.maximum(np.abs(z_s), 1e-12)), np.nan)
+        lo_w = math.log10(max(abs(eff_lo), 1e-12))
+        hi_w = math.log10(max(abs(eff_hi), 1e-12))
+        z_mid = 0.5 * (lo_w + hi_w)
+        z_half = max(0.5 * (hi_w - lo_w), 1e-9)
+        nz_norm = np.where(np.isfinite(z_work), ((z_work - z_mid) / z_half) * float(warp_scale), 0.0)
+    else:
+        z_mid = 0.5 * (eff_lo + eff_hi)
+        z_half = max(0.5 * (eff_hi - eff_lo), 1e-9)
+        nz_norm = np.where(np.isfinite(z_s), ((z_s - z_mid) / z_half) * float(warp_scale), 0.0)
 
     verts = np.column_stack([nx_norm.ravel(), ny_norm.ravel(), nz_norm.ravel()])
     valid = np.isfinite(z_s)
@@ -253,9 +273,11 @@ def build_slice_mesh(
     ny, nx = z.shape
     sx = max(1, nx // max_dim)
     sy = max(1, ny // max_dim)
-    xs_s = xs[::sx]
-    ys_s = ys[::sy]
-    z_s = z[::sy, ::sx]
+    ix = _subsample_indices(nx, sx)
+    iy = _subsample_indices(ny, sy)
+    xs_s = xs[ix]
+    ys_s = ys[iy]
+    z_s = z[np.ix_(iy, ix)]
     ny_s, nx_s = z_s.shape
 
     rgba, eff_lo, eff_hi = map_scalars_to_rgba(
@@ -334,10 +356,13 @@ def marching_tetrahedra(
     sx = max(1, (nx - 1) // max_cells_per_axis)
     sy = max(1, (ny - 1) // max_cells_per_axis)
     sz = max(1, (nz - 1) // max_cells_per_axis)
-    xs = xs[::sx]
-    ys = ys[::sy]
-    zs = zs[::sz]
-    vol = vol[::sx, ::sy, ::sz]
+    ix = _subsample_indices(nx, sx)
+    iy = _subsample_indices(ny, sy)
+    iz = _subsample_indices(nz, sz)
+    xs = xs[ix]
+    ys = ys[iy]
+    zs = zs[iz]
+    vol = vol[np.ix_(ix, iy, iz)]
     nx, ny, nz = vol.shape
     if nx < 2 or ny < 2 or nz < 2:
         return {"verts": np.zeros((0, 3)), "faces": np.zeros((0, 3), dtype=np.int64), "colors": np.zeros((0, 4), dtype=np.uint8), "normals": np.zeros((0, 3))}

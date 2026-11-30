@@ -487,6 +487,7 @@ class Jaxpi2SphereTrainer(Trainer):
         return dict(
             format="sphere-jaxpi2-adaptation",
             version=1,
+            trainer_class=type(self).__qualname__,
             code_and_initial_sha256=digest.hexdigest(),
             torch_version=str(torch.__version__),
             sampling=self.sampler.identity(),
@@ -554,6 +555,7 @@ class Jaxpi2SphereTrainer(Trainer):
                 raise ValueError(f"{label} tensor '{key}' shape/dtype or finite-value mismatch.")
 
     def load_training_state(self, state):
+        self._require_compiled()
         from ..checkpoint import validate_optimizer
 
         expected_keys = {
@@ -579,62 +581,93 @@ class Jaxpi2SphereTrainer(Trainer):
         }
         if not isinstance(state, dict) or set(state) != expected_keys:
             raise ValueError("Invalid JAXPI2 checkpoint structure.")
-        if json.dumps(state["identity"], sort_keys=True) != json.dumps(self.identity(), sort_keys=True):
+        try:
+            same_identity = json.dumps(state["identity"], sort_keys=True, allow_nan=False) == json.dumps(
+                self.identity(), sort_keys=True, allow_nan=False
+            )
+        except (TypeError, ValueError):
+            same_identity = False
+        if not same_identity:
             raise ValueError("Checkpoint code, initial data, configuration or device differs.")
         steps = state["iter"]
         if type(steps) is not int or steps < 0:
             raise ValueError("Invalid checkpoint update index.")
-        if type(state["balance_count"]) is not int or state["balance_count"] < 0:
+        if type(state["balance_count"]) is not int or not 0 <= state["balance_count"] <= steps:
             raise ValueError("Invalid checkpoint balance_count.")
-        if type(state["pts_count"]) is not int or state["pts_count"] < 0:
+        if type(state["pts_count"]) is not int or not 0 <= state["pts_count"] <= steps:
             raise ValueError("Invalid checkpoint pts_count.")
         min_causal = state["minimum_causal_weight"]
         if min_causal is not None and (
             type(min_causal) not in (int, float) or not math.isfinite(min_causal) or min_causal < 0.0
         ):
             raise ValueError("Invalid checkpoint minimum_causal_weight.")
-        for label, table, expected_table in (
-            ("weights", state["weights"], self.weights),
-            ("pts_weights", state["pts_weights"], self.pts_weights),
-        ):
-            if (
-                not isinstance(table, dict)
-                or set(table) != set(expected_table)
-                or any(
-                    not isinstance(k, str) or type(v) not in (int, float) or not math.isfinite(v) or v < 0.0
+        def _valid_weight_map(table, expected_names):
+            return (
+                isinstance(table, dict)
+                and set(table) == expected_names
+                and all(
+                    isinstance(k, str) and type(v) in (int, float) and math.isfinite(v) and v >= 0.0
                     for k, v in table.items()
                 )
-            ):
-                raise ValueError(f"Invalid checkpoint {label}.")
+            )
+
+        expected_weight_keys = set(self.weights)
+        expected_pts_keys = set(self.VARIABLE_KEYS)
+        if not _valid_weight_map(state["weights"], expected_weight_keys):
+            raise ValueError("Invalid checkpoint weights.")
+        if not _valid_weight_map(state["pts_weights"], expected_pts_keys):
+            raise ValueError("Invalid checkpoint pts_weights.")
         loss_history = state["loss_history"]
         training_history = state["training_history"]
         if (
             not isinstance(loss_history, list)
             or not isinstance(training_history, list)
             or len(loss_history) != len(training_history)
+            or len(loss_history) > steps
             or any(type(v) not in (int, float) or not math.isfinite(v) for v in training_history)
             or any(
                 not isinstance(rec, dict)
+                or "total" not in rec
+                or rec["total"] != tot
                 or any(not isinstance(k, str) or type(v) not in (int, float) or not math.isfinite(v) for k, v in rec.items())
-                for rec in loss_history
+                for rec, tot in zip(loss_history, training_history)
             )
         ):
             raise ValueError("Invalid checkpoint loss or training history.")
 
-        def _all_finite_nested(obj):
-            if isinstance(obj, dict):
-                return all(isinstance(k, str) and _all_finite_nested(v) for k, v in obj.items())
-            if isinstance(obj, (list, tuple)):
-                return all(_all_finite_nested(v) for v in obj)
-            if type(obj) in (int, float):
-                return math.isfinite(obj)
-            return obj is None or isinstance(obj, str)
+        balance_history = state["balance_history"]
+        active_weight_keys = expected_weight_keys - {"pde"}
+        if (
+            not isinstance(balance_history, list)
+            or len(balance_history) > state["balance_count"]
+            or any(
+                not isinstance(ev, dict)
+                or set(ev) != {"after_update", "norms", "targets", "weights"}
+                or type(ev["after_update"]) is not int
+                or not 1 <= ev["after_update"] <= steps
+                or not _valid_weight_map(ev["norms"], active_weight_keys)
+                or not _valid_weight_map(ev["targets"], active_weight_keys)
+                or not _valid_weight_map(ev["weights"], expected_weight_keys)
+                for ev in balance_history
+            )
+        ):
+            raise ValueError("Invalid checkpoint balance_history.")
 
-        for label in ("balance_history", "pts_history"):
-            if not isinstance(state[label], list) or any(
-                not isinstance(rec, dict) or not _all_finite_nested(rec) for rec in state[label]
-            ):
-                raise ValueError(f"Invalid checkpoint {label}.")
+        pts_history = state["pts_history"]
+        if (
+            not isinstance(pts_history, list)
+            or len(pts_history) > state["pts_count"]
+            or any(
+                not isinstance(ev, dict)
+                or set(ev) != {"after_update", "targets", "pts_weights"}
+                or type(ev["after_update"]) is not int
+                or not 1 <= ev["after_update"] <= steps
+                or not _valid_weight_map(ev["targets"], expected_pts_keys)
+                or not _valid_weight_map(ev["pts_weights"], expected_pts_keys)
+                for ev in pts_history
+            )
+        ):
+            raise ValueError("Invalid checkpoint pts_history.")
 
         # Validate all model state dicts and optimizer tensors before mutating live state.
         self._validate_module_state(self.network, state["network"], "Network")
@@ -665,6 +698,13 @@ class Jaxpi2SphereTrainer(Trainer):
             or torch_rng.shape != expected_torch_rng.shape
         ):
             raise ValueError("Invalid checkpoint Torch CPU RNG state.")
+        sampler_rng_cpu = sampler_rng.detach().cpu().clone()
+        torch_rng_cpu = torch_rng.detach().cpu().clone()
+        try:
+            torch.Generator(device="cpu").set_state(sampler_rng_cpu)
+            torch.Generator(device="cpu").set_state(torch_rng_cpu)
+        except (RuntimeError, TypeError) as error:
+            raise ValueError("Invalid checkpoint CPU RNG payload.") from error
         if self.device.type == "cuda":
             expected_cuda_rng = torch.cuda.get_rng_state_all()
             cuda_rng = state["cuda_rng"]
@@ -680,7 +720,7 @@ class Jaxpi2SphereTrainer(Trainer):
         elif state["cuda_rng"] != []:
             raise ValueError("CPU checkpoint cannot contain CUDA RNG state.")
 
-        # Snapshot all mutable state (tensors, optimizer, and RNGs) before applying any update.
+        # Snapshot all mutable live state (tensors, optimizer, and RNGs) before applying any update.
         old_network = deepcopy(self.network.state_dict())
         old_prev = deepcopy(self._prev_network.state_dict()) if self._prev_network is not None else None
         old_init = deepcopy(self._init_network.state_dict()) if self._init_network is not None else None
@@ -690,7 +730,7 @@ class Jaxpi2SphereTrainer(Trainer):
         old_cuda_rng = (
             [t.detach().cpu().clone() for t in torch.cuda.get_rng_state_all()]
             if self.device.type == "cuda"
-            else []
+            else None
         )
         # Perform all fallible state_dict and RNG restorations first; commit scalar/history
         # attributes only after every restoration succeeds so failure leaves live state untouched.
@@ -701,8 +741,8 @@ class Jaxpi2SphereTrainer(Trainer):
             if self._init_network is not None:
                 self._init_network.load_state_dict(state["init_network"], strict=True)
             self.optimizer.load_state_dict(deepcopy(state["optimizer"]))
-            self.sampler.generator.set_state(sampler_rng.detach().cpu().clone())
-            torch.set_rng_state(torch_rng.detach().cpu().clone())
+            self.sampler.generator.set_state(sampler_rng_cpu)
+            torch.set_rng_state(torch_rng_cpu)
             if self.device.type == "cuda":
                 torch.cuda.set_rng_state_all([t.detach().cpu().clone() for t in state["cuda_rng"]])
         except BaseException:
@@ -714,15 +754,15 @@ class Jaxpi2SphereTrainer(Trainer):
             self.optimizer.load_state_dict(old_opt)
             self.sampler.generator.set_state(old_sampler_rng)
             torch.set_rng_state(old_torch_rng)
-            if self.device.type == "cuda":
+            if old_cuda_rng is not None:
                 torch.cuda.set_rng_state_all(old_cuda_rng)
             raise
 
         self.iter = steps
         self.weights = deepcopy(state["weights"])
         self.pts_weights = deepcopy(state["pts_weights"])
-        self.balance_history = deque(deepcopy(state["balance_history"]), maxlen=self.history_limit)
-        self.pts_history = deque(deepcopy(state["pts_history"]), maxlen=self.history_limit)
+        self.balance_history = deque(deepcopy(balance_history), maxlen=self.history_limit)
+        self.pts_history = deque(deepcopy(pts_history), maxlen=self.history_limit)
         self.loss_history = deque(deepcopy(loss_history), maxlen=self.history_limit)
         self.training_history = deque(deepcopy(training_history), maxlen=self.history_limit)
         self.balance_count = state["balance_count"]
@@ -789,6 +829,18 @@ class Jaxpi2MultiStageCropTrainer(Jaxpi2CropTrainer):
     def compile(self, *, device: str = "cpu"):
         self.prev_solution.to(device)
         return super().compile(device=device)
+
+    def identity(self):
+        base = super().identity()
+        prev_digest = hashlib.sha256()
+        for name, tensor in self.prev_solution.state_dict().items():
+            t = tensor.detach().cpu().contiguous()
+            prev_digest.update(name.encode())
+            prev_digest.update(str((str(t.dtype), tuple(t.shape))).encode())
+            prev_digest.update(t.numpy().tobytes())
+        base["stage_eps"] = self.stage_eps
+        base["prev_solution_sha256"] = prev_digest.hexdigest()
+        return base
 
     def _corr_target(self, q: torch.Tensor, target, comp_idx: int) -> torch.Tensor:
         with torch.no_grad():

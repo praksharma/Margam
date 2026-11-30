@@ -140,6 +140,8 @@ def project(grad: torch.Tensor, q_list: List[Optional[torch.Tensor]]) -> torch.T
     out = grad
     for mat in q_list:
         if mat is not None:
+            if mat.dtype != out.dtype:
+                mat = mat.to(out.dtype)
             out = torch.tensordot(out, mat, dims=([0], [0]))
         elif out.ndim > 1:
             out = out.permute(*range(1, out.ndim), 0)
@@ -150,6 +152,8 @@ def project_back(grad: torch.Tensor, q_list: List[Optional[torch.Tensor]]) -> to
     out = grad
     for mat in q_list:
         if mat is not None:
+            if mat.dtype != out.dtype:
+                mat = mat.to(out.dtype)
             out = torch.tensordot(out, mat, dims=([0], [1]))
         elif out.ndim > 1:
             out = torch.moveaxis(out, 0, -1)
@@ -273,16 +277,15 @@ class Jaxpi2Optimizer(torch.optim.Optimizer):
         state = self.state[p]
         if state:
             return state
-        qr_dtype = _resolve_qr_dtype(self.config.qr_dtype, p.dtype)
         state["step"] = 0
         state["exp_avg"] = torch.zeros_like(p)
         state["exp_avg_sq"] = torch.zeros_like(p)
         if self.config.optimizer.lower() == "soap":
             state["GG"] = init_conditioner(
-                p, self.config.max_precond_dim, self.config.precondition_1d, qr_dtype
+                p, self.config.max_precond_dim, self.config.precondition_1d, p.dtype
             )
             state["Q"] = init_conditioner(
-                p, self.config.max_precond_dim, self.config.precondition_1d, qr_dtype
+                p, self.config.max_precond_dim, self.config.precondition_1d, p.dtype
             )
         if self.config.schedule_free:
             state["z"] = p.detach().clone()
@@ -448,8 +451,9 @@ class Jaxpi2Optimizer(torch.optim.Optimizer):
         step_count = copied.pop("jaxpi2_step_count", 0)
         super().load_state_dict(copied)
         self._step_count = int(step_count)
+        restored_lr = self.current_lr if self._step_count > 0 else float(self.config.learning_rate)
         for group in self.param_groups:
-            group["lr"] = self.current_lr
+            group["lr"] = restored_lr
             for p in group["params"]:
                 state = self.state.get(p)
                 if not state:
@@ -460,6 +464,6 @@ class Jaxpi2Optimizer(torch.optim.Optimizer):
                 for key in ("GG", "Q"):
                     if key in state and isinstance(state[key], list):
                         state[key] = [
-                            m.to(device=p.device) if isinstance(m, torch.Tensor) else None
+                            m.to(device=p.device, dtype=p.dtype) if isinstance(m, torch.Tensor) else None
                             for m in state[key]
                         ]

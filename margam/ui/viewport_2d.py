@@ -194,9 +194,11 @@ class Viewport2D(QWidget):
                         symmetric=True if is_err else self.symmetric,
                         log_scale=False if is_err else self.log_scale,
                         include_vectors=(mode == "prediction"),
+                        display_mode=mode,
                     )
                     self._panels.append(panel)
-                self.effective_vmin, self.effective_vmax = shared_lo, shared_hi
+                self.effective_vmin = self._panels[0]["vmin"]
+                self.effective_vmax = self._panels[0]["vmax"]
             else:
                 mode = self.display_mode
                 if mode != "prediction" and not self.dataset.has_reference_for(self.field_name, self.time_index):
@@ -218,6 +220,7 @@ class Viewport2D(QWidget):
                     symmetric=self.symmetric or (mode == "signed_error" and self.auto_range),
                     log_scale=self.log_scale,
                     include_vectors=True,
+                    display_mode=mode,
                 )
                 self._panels.append(panel)
                 self.effective_vmin = panel["vmin"]
@@ -240,6 +243,7 @@ class Viewport2D(QWidget):
         symmetric: bool,
         log_scale: bool,
         include_vectors: bool,
+        display_mode: str = "prediction",
     ) -> dict[str, Any]:
         # Quantize values for filled contours mode
         render_grid = grid
@@ -289,7 +293,7 @@ class Viewport2D(QWidget):
             pts = self.dataset.spatial_points(self.time_index)
             if self.dataset.spatial_dim == 2:
                 scatter_pts = pts
-                vals = self.dataset.field_values(self.field_name, mode="prediction", time_index=self.time_index)
+                vals = self.dataset.field_values(self.field_name, mode=display_mode, time_index=self.time_index)
                 scatter_rgba, _, _ = map_scalars_to_rgba(vals, cmap=cmap, vmin=eff_lo, vmax=eff_hi, symmetric=symmetric, log_scale=log_scale)
 
         return {

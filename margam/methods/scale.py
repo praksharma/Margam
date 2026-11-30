@@ -111,15 +111,21 @@ class ScalePINN(PINN):
         state=super().training_state();state['scale']=deepcopy(dict(settings=self.signature,previous=self.previous.state_dict(),diagnostics=self.diagnostics));return state
 
     def load_training_state(self,state):
+        self._require_compiled()
         payload=state.get('scale') if isinstance(state,dict) else None
         if isinstance(payload,dict) and isinstance(payload.get('settings'),dict) and isinstance(payload['settings'].get('configuration'),dict):
             from ..components.gpinn_config import gpinn_defaults
-            payload=deepcopy(payload);payload['settings']['configuration'].setdefault('gpinn_weights',gpinn_defaults())
+            payload=deepcopy(payload);cfg=payload['settings']['configuration']
+            for key in ('dsgnar_settings','fbpinn_settings'):cfg.pop(key,None)
+            cfg.setdefault('gpinn_weights',gpinn_defaults())
             from ..components.rba_config import rba_defaults
-            payload['settings']['configuration'].setdefault('rba_settings',rba_defaults())
-            payload['settings']['configuration'].setdefault('pde_points','interior')
-            payload['settings']['configuration'].setdefault('bc_weights',{})
-            payload['settings']['configuration'].setdefault('inverse_settings',dict(lambda_1=0.,log_lambda_2=-6.))
+            cfg.setdefault('rba_settings',rba_defaults())
+            cfg.setdefault('pde_points','interior')
+            cfg.setdefault('bc_weights',{})
+            cfg.setdefault('inverse_settings',dict(lambda_1=0.,log_lambda_2=-6.))
+            for key,val in (('z_min',0.),('z_max',1.),('sphere_x',.5),('sphere_y',.5),('sphere_z',.5),('sphere_radius',.2),('parametric_axes',())):
+                cfg.setdefault(key,val)
+            if isinstance(cfg.get('parametric_axes'),list):cfg['parametric_axes']=tuple(cfg['parametric_axes'])
         if not isinstance(payload,dict) or set(payload)!={'settings','previous','diagnostics'} or payload['settings']!=self.signature:raise ValueError('Scale-PINN checkpoint configuration differs.')
         expected=self.previous.state_dict();previous=payload['previous'];records=payload['diagnostics'];steps=state.get('iter')
         if not isinstance(previous,dict) or set(previous)!=set(expected) or any(not isinstance(value,torch.Tensor) or value.shape!=expected[name].shape or value.dtype!=expected[name].dtype or not torch.isfinite(value).all() for name,value in previous.items()):raise ValueError('Invalid Scale previous-iterate network.')

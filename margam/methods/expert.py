@@ -201,7 +201,9 @@ class ExpertPINN(PINN):
             if isinstance(configuration,dict):
                 from ..templates.poisson import PoissonConfig
                 defaults=asdict(PoissonConfig())
-                for key in ('t_min','t_max','cylinder_x','cylinder_y','cylinder_radius','fourth_order','startup_time','scale_settings','gpinn_weights','rba_settings','pde_points','bc_weights','inverse_settings'):configuration.setdefault(key,defaults[key])
+                for key in ('dsgnar_settings','fbpinn_settings'):configuration.pop(key,None)
+                for key in ('t_min','t_max','cylinder_x','cylinder_y','cylinder_radius','z_min','z_max','sphere_x','sphere_y','sphere_z','sphere_radius','parametric_axes','fourth_order','startup_time','scale_settings','gpinn_weights','rba_settings','pde_points','bc_weights','inverse_settings'):configuration.setdefault(key,defaults[key])
+                if isinstance(configuration.get('parametric_axes'),list):configuration['parametric_axes']=tuple(configuration['parametric_axes'])
             saved=configuration.get('expert_settings')
             if isinstance(saved,dict):payload['settings']['configuration']['expert_settings']={**expert_defaults(),**saved}
         if not isinstance(payload,dict) or not {'settings','coefficients','history'}<=set(payload)<={'settings','coefficients','history','minimum_causal_weight'} or payload['settings']!=self.expert_signature:raise ValueError('Expert PINN checkpoint settings differ.')

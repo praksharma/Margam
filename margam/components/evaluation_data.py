@@ -33,11 +33,16 @@ def validate_source(source,*,reference=False):
     if not reference and source['values']:raise ValueError('Evaluation points supply coordinates/IDs, not reference fields.')
 
 
-def validate_ids(ids,points,transient=False):
+def _time_column(config):
+    bounds=getattr(config,'spatial_time_bounds',config.bounds)
+    return len(bounds[0])-1
+
+
+def validate_ids(ids,points,transient=False,*,time_index=-1):
     if ids is None:return
     if not isinstance(ids,list) or len(ids)!=len(points) or any(type(v) not in (str,int) or isinstance(v,str) and (not v.strip() or len(v)>256 or '\x00' in v) for v in ids):raise ValueError('IDs must be nonempty strings (up to 256 characters) or integers, one per row.')
     if transient and len(points):
-        times=np.asarray([point[-1] for point in points],dtype=float)
+        times=np.asarray([point[time_index] for point in points],dtype=float)
         frames=cluster_1d(times,_time_tolerance(times)).tolist()
         keys=[(str(v),frame) for v,frame in zip(ids,frames)]
     else:
@@ -56,7 +61,7 @@ def validate_points(points,config,ids=None):
         obs_dim=3 if obs['kind']=='sphere' else 2
         if not fluid_mask(a,obs,strict_interior=False,tolerance=float(max(tolerance[:obs_dim]))).all():
             raise ValueError('Evaluation points lie inside the solid '+obs['kind']+'.')
-    validate_ids(ids,a.tolist(),config.is_time_dependent)
+    validate_ids(ids,a.tolist(),config.is_time_dependent,time_index=_time_column(config) if config.is_time_dependent else -1)
     return a
 
 
@@ -113,8 +118,9 @@ def align_reference(reference,points,point_ids,config):
     tolerance=np.maximum(np.ptp(b,axis=0)*1e-9,np.finfo(float).eps*np.maximum(1,np.abs(b).max(axis=0))*8)
     if point_ids is not None and reference.point_ids is not None:
         if config.is_time_dependent:
-            combined_t=np.concatenate((a[:,-1],b[:,-1]))
-            t_ranks=cluster_1d(combined_t,float(tolerance[-1]))
+            t_col=_time_column(config)
+            combined_t=np.concatenate((a[:,t_col],b[:,t_col]))
+            t_ranks=cluster_1d(combined_t,float(tolerance[t_col]))
             t_a,t_b=t_ranks[:len(a)].tolist(),t_ranks[len(a):].tolist()
         else:
             t_a=t_b=[0]*len(a)

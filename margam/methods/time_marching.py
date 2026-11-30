@@ -131,6 +131,10 @@ class TimeMarchingPINN:
             payload['configuration'].setdefault('pde_points','interior')
             payload['configuration'].setdefault('bc_weights',{})
             payload['configuration'].setdefault('inverse_settings',dict(lambda_1=0.,log_lambda_2=-6.))
+            for key,val in (('z_min',0.),('z_max',1.),('sphere_x',.5),('sphere_y',.5),('sphere_z',.5),('sphere_radius',.2),('parametric_axes',())):
+                payload['configuration'].setdefault(key,val)
+            if isinstance(payload['configuration'].get('parametric_axes'),list):
+                payload['configuration']['parametric_axes']=tuple(payload['configuration']['parametric_axes'])
         if not isinstance(payload,dict) or set(payload)!={'configuration','completed'} or payload['configuration']!=self.signature:raise ValueError('Time-marching configuration differs.')
         completed=payload['completed']
         if not isinstance(completed,list) or len(completed)>=self.count:raise ValueError('Invalid completed time windows.')
@@ -140,7 +144,17 @@ class TimeMarchingPINN:
             if not isinstance(previous,dict) or previous.get('iter')!=self.window_steps:raise ValueError('Invalid time-window update count.')
             candidate.active.load_training_state(previous);prefix.extend(previous['loss_history']);candidate._advance()
         steps=state.get('iter');offset=len(prefix)
-        if type(steps) is not int or not offset<=steps<=100000 or len(state.get('loss_history',[]))!=steps or state['loss_history'][:offset]!=prefix or state.get('training_history')!=[row['total'] for row in state['loss_history']]:raise ValueError('Invalid time-marching history.')
+        loss_history=state.get('loss_history');training_history=state.get('training_history')
+        if (
+            type(steps) is not int
+            or not offset<=steps<=100000
+            or not isinstance(loss_history,list)
+            or not isinstance(training_history,list)
+            or len(loss_history)!=steps
+            or any(not isinstance(row,dict) or 'total' not in row for row in loss_history)
+            or loss_history[:offset]!=prefix
+            or training_history!=[row['total'] for row in loss_history]
+        ):raise ValueError('Invalid time-marching history.')
         local=steps-offset
         if len(completed)>0 and local==0:raise ValueError('Completed time windows require at least one update in the active window.')
         if len(completed)<self.count-1 and local>self.window_steps:raise ValueError('Time-window phase exceeds its update budget.')

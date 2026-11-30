@@ -80,13 +80,19 @@ class GradientEnhancedPINN(PINN):
         state=super().training_state();state['gpinn']=deepcopy(self.signature);return state
 
     def load_training_state(self,state):
+        self._require_compiled()
         if isinstance(state,dict) and isinstance(state.get('gpinn'),dict) and isinstance(state['gpinn'].get('configuration'),dict):
             from ..components.rba_config import rba_defaults
-            state=deepcopy(state)
-            if 'bc_weights' in self.configuration:state['gpinn']['configuration'].setdefault('bc_weights',{})
-            if 'inverse_settings' in self.configuration:state['gpinn']['configuration'].setdefault('inverse_settings',dict(lambda_1=0.,log_lambda_2=-6.))
-            if 'pde_points' in self.configuration:state['gpinn']['configuration'].setdefault('pde_points','interior')
-            if 'rba_settings' in self.configuration:state['gpinn']['configuration'].setdefault('rba_settings',rba_defaults())
+            state=deepcopy(state);cfg=state['gpinn']['configuration']
+            for key in ('dsgnar_settings','fbpinn_settings'):cfg.pop(key,None)
+            if 'bc_weights' in self.configuration:cfg.setdefault('bc_weights',{})
+            if 'inverse_settings' in self.configuration:cfg.setdefault('inverse_settings',dict(lambda_1=0.,log_lambda_2=-6.))
+            if 'pde_points' in self.configuration:cfg.setdefault('pde_points','interior')
+            if 'rba_settings' in self.configuration:cfg.setdefault('rba_settings',rba_defaults())
+            for key,val in (('z_min',0.),('z_max',1.),('sphere_x',.5),('sphere_y',.5),('sphere_z',.5),('sphere_radius',.2),('parametric_axes',())):
+                if key in self.configuration:cfg.setdefault(key,val)
+            if isinstance(cfg.get('parametric_axes'),list) and isinstance(self.configuration.get('parametric_axes'),tuple):
+                cfg['parametric_axes']=tuple(cfg['parametric_axes'])
         if not isinstance(state,dict) or state.get('gpinn')!=self.signature:raise ValueError('gPINN checkpoint gradient weights, coordinates or configuration differ.')
         from ..components.losses import loss_record_keys
         names={'pde','total',*('pde_grad_'+name for name in self.directions),*(c.name for c,_,_ in self._constraints)}

@@ -8,7 +8,7 @@ from tempfile import NamedTemporaryFile
 import threading
 from typing import Any
 import numpy as np
-from PySide6.QtCore import Qt, QSize, QThread, QTimer, Signal
+from PySide6.QtCore import QEventLoop, Qt, QSize, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import (
     QApplication,
@@ -39,7 +39,7 @@ from .viewport_2d import ColorbarWidget, Viewport2D
 from .viewport_3d import Viewport3D
 from ..visualization.colormaps import COLORMAPS, COLORMAP_LABELS
 from ..visualization.dataset import DISPLAY_MODES, SolutionDataset
-from ..visualization.loaders import from_file, from_output_result, from_run_archive
+from ..visualization.loaders import _build_lazy_checkpoint_model, from_file, from_output_result, from_run_archive
 
 
 _ACTIVE_LIVE_WORKERS: set["_LiveParamWorker"] = set()
@@ -157,6 +157,8 @@ class _LiveParamWorker(QThread):
 class SolutionExplorerWindow(QMainWindow):
     """Standalone modeless post-processor supporting 1D, 2D, 3D, transient, and parametric PINNs."""
 
+    closed = Signal()
+
     def __init__(self, owner=None, dataset: SolutionDataset | None = None):
         super().__init__(owner)
         self.owner = owner
@@ -175,6 +177,7 @@ class SolutionExplorerWindow(QMainWindow):
         self._live_param_seq = 0
         self._live_param_pending: dict[str, float] | None = None
         self._close_pending = False
+        self._quit_app_on_close = False
         _ensure_quit_hook()
 
         self.setWindowTitle("Margam · Solution Explorer")
@@ -691,6 +694,10 @@ class SolutionExplorerWindow(QMainWindow):
             if self.owner.last_run is not None and self.owner.last_run.model is not None
             else None
         )
+        if live_model is None and getattr(self.owner, "loaded_checkpoint", None) is not None:
+            first_cfg = next((p.get("config") for p in outputs.values() if p.get("config") is not None), None)
+            if first_cfg is not None and getattr(first_cfg, "parametric_axes", ()):
+                live_model = _build_lazy_checkpoint_model(first_cfg, self.owner.loaded_checkpoint)
         titles = {n.identifier: n.title for n in self.owner.scene.nodes()}
         loaded: dict[str, SolutionDataset] = {}
         for oid, payload in outputs.items():
@@ -845,6 +852,22 @@ class SolutionExplorerWindow(QMainWindow):
     def current_continuous_params(self) -> dict[str, float]:
         return {name: float(spin.value()) for name, (_, spin, _) in self._live_param_controls.items()}
 
+    def _clear_close_pending(self):
+        self._close_pending = False
+        _ACTIVE_CLOSING_EXPLORERS.discard(self)
+
+    def showEvent(self, event):
+        self._clear_close_pending()
+        super().showEvent(event)
+
+    def _cancel_live_param_work(self):
+        self._live_param_timer.stop()
+        self._live_param_pending = None
+        self._live_param_seq += 1
+        worker = self._live_param_worker
+        if worker is not None and worker.isRunning():
+            worker.request_cancel()
+
     def reset_continuous_params(self):
         if self._base_parametric_dataset is None:
             return
@@ -857,8 +880,7 @@ class SolutionExplorerWindow(QMainWindow):
             slider.blockSignals(True)
             slider.setValue(0 if hi <= lo else int(round((default - lo) / (hi - lo) * 1000)))
             slider.blockSignals(False)
-        self._live_param_timer.stop()
-        self._live_param_seq += 1
+        self._cancel_live_param_work()
         self.set_dataset(self._base_parametric_dataset, preserve_lock=True, rebuild_parametric=False)
         if self._live_param_status is not None:
             self._live_param_status.setText("Restored default parameters")
@@ -898,8 +920,7 @@ class SolutionExplorerWindow(QMainWindow):
                 active[name] = float(val)
 
         if sync:
-            self._live_param_timer.stop()
-            self._live_param_seq += 1
+            self._cancel_live_param_work()
             updated = _evaluate_parametric_dataset(base, active)
             self._apply_live_param_result(self._live_param_seq, active, updated)
             return updated
@@ -941,6 +962,9 @@ class SolutionExplorerWindow(QMainWindow):
             self._live_param_status.setText(f"Evaluation failed: {message}")
 
     def _on_live_param_finished(self):
+        sender = self.sender()
+        if sender is not None and sender is not self._live_param_worker:
+            return
         worker = self._live_param_worker
         self._live_param_worker = None
         if worker is not None:
@@ -951,12 +975,9 @@ class SolutionExplorerWindow(QMainWindow):
             _ACTIVE_CLOSING_EXPLORERS.discard(self)
             self._live_param_pending = None
             self.close()
-            self.deleteLater()
-            app = QApplication.instance()
-            if app is not None and app.quitOnLastWindowClosed():
-                other_visible = any(w is not self and w.isVisible() for w in app.topLevelWidgets())
-                if not other_visible and not _ACTIVE_CLOSING_EXPLORERS:
-                    app.quit()
+            if self._close_pending:
+                self._close_pending = False
+                self._emit_closed_and_quit()
             return
         if self._live_param_pending is not None:
             pending = self._live_param_pending
@@ -969,7 +990,10 @@ class SolutionExplorerWindow(QMainWindow):
             return [], []
         param_name = self._live_resp_axis_combo.currentData()
         metric = self._live_resp_metric_combo.currentData() if self._live_resp_metric_combo else "max"
-        field_name = self.field_combo.currentText() or base.field_names[0]
+        raw_names = base.raw_field_names()
+        field_name = self.field_combo.currentText() or (raw_names[0] if raw_names else "")
+        if not field_name:
+            return [], []
         spec = next((s for s in base.param_specs if s["name"] == param_name), None)
         if spec is None:
             return [], []
@@ -980,6 +1004,7 @@ class SolutionExplorerWindow(QMainWindow):
         t_val = float(base.times[t_idx]) if base.is_time_dependent and len(base.times) > t_idx else None
         f_idx = base._frame_indices[t_idx] if base.is_time_dependent and len(base._frame_indices) > t_idx else np.arange(len(base.points))
         spatial_pts = base.points[f_idx][:, list(base.spatial_indices)]
+        cached_grid = base.frame_grid(t_idx)
 
         ys = []
         for xv in xs:
@@ -989,16 +1014,29 @@ class SolutionExplorerWindow(QMainWindow):
             if field_name in pred:
                 arr = np.asarray(pred[field_name], dtype=np.float64).reshape(-1)
             else:
-                first_key = next(iter(pred))
-                arr = np.asarray(pred[first_key], dtype=np.float64).reshape(-1)
-            if metric == "max":
-                ys.append(float(np.max(arr)))
+                frame_ds = SolutionDataset(
+                    points=spatial_pts,
+                    coordinate_names=base.spatial_names,
+                    fields={k: np.asarray(v, dtype=np.float64).reshape(-1) for k, v in pred.items()},
+                    obstacle=base.obstacle,
+                )
+                frame_ds._grid_cache[0] = cached_grid
+                try:
+                    arr = frame_ds.field_values(field_name)
+                except KeyError:
+                    first_key = next(iter(pred))
+                    arr = np.asarray(pred[first_key], dtype=np.float64).reshape(-1)
+            finite = arr[np.isfinite(arr)]
+            if len(finite) == 0:
+                ys.append(float("nan"))
+            elif metric == "max":
+                ys.append(float(np.max(finite)))
             elif metric == "min":
-                ys.append(float(np.min(arr)))
+                ys.append(float(np.min(finite)))
             elif metric == "mean":
-                ys.append(float(np.mean(arr)))
+                ys.append(float(np.mean(finite)))
             else:
-                ys.append(float(np.sqrt(np.mean(arr * arr))))
+                ys.append(float(np.sqrt(np.mean(finite * finite))))
 
         xs_list = xs.tolist()
         self.probe_plot.set_series(
@@ -1009,6 +1047,8 @@ class SolutionExplorerWindow(QMainWindow):
 
     def set_study(self, collection):
         """Attach a StudyCollection and populate dynamic parametric scrubbers and response tools."""
+        self._cancel_live_param_work()
+        self._base_parametric_dataset = None
         self.study = collection
         self._clear_parametric_panel()
         self._study_output_id = None
@@ -1193,8 +1233,7 @@ class SolutionExplorerWindow(QMainWindow):
         self.play_button.setChecked(False)
         self.dataset = dataset
         if rebuild_parametric and self.study is None:
-            self._live_param_timer.stop()
-            self._live_param_seq += 1
+            self._cancel_live_param_work()
             self._base_parametric_dataset = dataset
             self._build_continuous_parametric_panel(dataset)
         if not preserve_lock:
@@ -1506,8 +1545,13 @@ class SolutionExplorerWindow(QMainWindow):
         pt = stats.get("max_error_point")
         if pt is None:
             return None
-        if len(pt) >= 2:
+        if self.dataset.spatial_dim == 2 and len(pt) >= 2:
             self.viewport_2d.set_highlight_point((pt[0], pt[1]))
+        elif self.dataset.spatial_dim == 3 and len(pt) >= 3:
+            axis = (self.slice_axis_combo.currentData() or "z").lower()
+            axis = axis if axis in ("x", "y", "z") else "z"
+            other = [i for i in range(3) if i != ("x", "y", "z").index(axis)]
+            self.viewport_2d.set_highlight_point((pt[other[0]], pt[other[1]]))
         coord_str = ", ".join(f"{n}={v:.4g}" for n, v in zip(self.dataset.spatial_names, pt))
         msg = f"Max |error| = {stats['max_error']:.5g} at ({coord_str})"
         self.probe_readout.setText(msg)
@@ -1675,6 +1719,13 @@ class SolutionExplorerWindow(QMainWindow):
         self.statusBar().showMessage(f"Exported probe CSV · {target.name}")
         return True
 
+    def _emit_closed_and_quit(self):
+        self.closed.emit()
+        app = QApplication.instance()
+        if app is not None and (self._quit_app_on_close or app.quitOnLastWindowClosed()):
+            if not _ACTIVE_CLOSING_EXPLORERS and not any(w is not self and w.isVisible() for w in app.topLevelWidgets()):
+                app.quit()
+
     def closeEvent(self, event):
         self.play_timer.stop()
         self._live_param_timer.stop()
@@ -1689,12 +1740,17 @@ class SolutionExplorerWindow(QMainWindow):
                 self.hide()
                 event.ignore()
                 return
+            try:
+                worker.finished.disconnect(self._on_live_param_finished)
+            except (RuntimeError, TypeError):
+                pass
             _ACTIVE_LIVE_WORKERS.discard(worker)
             self._live_param_worker = None
             worker.deleteLater()
         self._close_pending = False
         _ACTIVE_CLOSING_EXPLORERS.discard(self)
         super().closeEvent(event)
+        self._emit_closed_and_quit()
 
 
 def _dataset_from_callable_or_model(
@@ -1853,8 +1909,26 @@ def launch_solution_explorer(source=None, *, block: bool = True, owner=None, **k
         window.set_datasets(datasets_map)
     elif study_path is not None:
         window.open_study_folder(study_path)
-    window.show()
-    window.raise_()
-    if block and owns_app:
-        app.exec()
+    if block and owner is None:
+        if owns_app:
+            window._quit_app_on_close = True
+            window.show()
+            window.raise_()
+            app.exec()
+        else:
+            loop = QEventLoop()
+            window.closed.connect(loop.quit)
+            try:
+                window.show()
+                window.raise_()
+                if window.isVisible() or window._close_pending:
+                    loop.exec()
+            finally:
+                try:
+                    window.closed.disconnect(loop.quit)
+                except (RuntimeError, TypeError):
+                    pass
+    else:
+        window.show()
+        window.raise_()
     return window

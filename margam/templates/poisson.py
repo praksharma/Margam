@@ -315,7 +315,15 @@ class PoissonConfig:
                 if self.adaptive_sampling.get('field',0)>=len(self.field_names):raise ValueError('Importance scoring field is not an output of this problem.')
             if self.interior_data:raise ValueError('Adaptive candidate generation currently supports built-in domains only; imported interior points need an explicit candidate source.')
             if self.method=='self_adaptive':raise ValueError('Adaptive sampling cannot yet move SA-PINN pointwise masks. Use baseline, hard-BC or LRA training.')
-            initial=math.isqrt(self.points)**2 if len(self.bounds[0])==2 and self.sampling=='grid' else self.points
+            dim=len(self.bounds[0])
+            if self.sampling=='grid' and dim>=2:
+                if dim==2:side=math.isqrt(self.points)
+                else:
+                    side=max(1,int(round(self.points**(1.0/dim))))
+                    while (side+1)**dim<=self.points:side+=1
+                    while side>1 and side**dim>self.points:side-=1
+                initial=side**dim
+            else:initial=self.points
             if self.pde_points=='both':
                 from ..components.collocation import boundary_rows
                 _,sets=sample_problem(self);initial+=len(boundary_rows(self,sets))
@@ -464,10 +472,14 @@ def sample_problem(config):
             if side == 'sphere':
                 sp_pts = _sample_sphere_surface(config.sphere_x,config.sphere_y,config.sphere_z,config.sphere_radius,recipe.points,recipe.seed)
                 if dim > 3:
-                    p_rows = sample_box(lower[3:], upper[3:], len(sp_pts), recipe.method, (recipe.seed + 17) % (2**31))
+                    import random
+                    p_seed = (recipe.seed + 17) % (2**31)
+                    p_rows = sample_box(lower[3:], upper[3:], len(sp_pts), recipe.method, p_seed)
                     # Ensure parameter rows match sphere point count even for grid rounding
                     if len(p_rows) < len(sp_pts):
-                        p_rows = sample_box(lower[3:], upper[3:], len(sp_pts), 'hammersley', (recipe.seed + 17) % (2**31))
+                        p_rows = sample_box(lower[3:], upper[3:], len(sp_pts), 'hammersley', p_seed)
+                    p_rows = list(p_rows)
+                    random.Random(p_seed).shuffle(p_rows)
                     boundaries[side] = [sp + p_rows[i] for i, sp in enumerate(sp_pts)]
                 else:
                     boundaries[side] = sp_pts
@@ -594,9 +606,18 @@ def _build_pinn(config,*,initial_teacher=None,time_origin=None):
         bc_type = config.bc_types.get(side, 'Dirichlet')
         bc_val = config.bc_values.get(side, 0.0)
         imported=imported_sets[side] if imported_sets is not None else read_points(config.boundary_data[side],len(config.bounds[0])) if config.boundary_data.get(side) else None
+        sphere_normal = None
         if side == 'sphere' and config.shape == 'SphereObstacle3D':
             sx,sy,sz,sr = config.sphere_x,config.sphere_y,config.sphere_z,config.sphere_radius
             normal = [[-(p[0]-sx)/sr, -(p[1]-sy)/sr, -(p[2]-sz)/sr] + [0.]*(dim-3) for p in rows]
+            if imported is None or imported[1] is None:
+                def sphere_normal(x, sx=sx, sy=sy, sz=sz, sr=sr):
+                    xd = x.detach()
+                    n = torch.zeros_like(xd)
+                    n[:, 0] = -(xd[:, 0] - sx) / sr
+                    n[:, 1] = -(xd[:, 1] - sy) / sr
+                    n[:, 2] = -(xd[:, 2] - sz) / sr
+                    return n
         else:
             base_n = normals.get(side, (0.,)*dim)
             normal = base_n[:dim] + (0.,)*max(0, dim-len(base_n))
@@ -607,25 +628,38 @@ def _build_pinn(config,*,initial_teacher=None,time_origin=None):
             # box side. Do not silently use analytical normals for arbitrary CAD.
             needs_normal=bc_type=='Neumann' or bc_type=='Custom' and Expression(config.bc_operators[side],dim,coordinates=config.coordinate_names).uses_normal or bool(config.bc_targets.get(side)) and Expression(config.bc_targets[side],dim,target=True,coordinates=config.coordinate_names).uses_normal
             if imported[1] is None and needs_normal:
-                axis=0 if side in ('left','right') else 1 if side in ('bottom','top') else 2
-                edge={'left':config.x_min,'right':config.x_max,'bottom':config.y_min,'top':config.y_max,'front':config.z_min,'back':config.z_max}[side]
-                if any(abs(row[axis]-edge)>1e-7 for row in rows):raise ValueError('Imported off-box boundary sets require explicit unit outward normals.')
+                if side == 'sphere' and config.shape == 'SphereObstacle3D':
+                    sx,sy,sz,sr = config.sphere_x,config.sphere_y,config.sphere_z,config.sphere_radius
+                    if any(abs(math.sqrt((row[0]-sx)**2+(row[1]-sy)**2+(row[2]-sz)**2)-sr)>1e-7 for row in rows):
+                        raise ValueError('Imported off-sphere boundary sets require explicit unit outward normals.')
+                elif side == 'initial' and config.shape == 'SpaceTime3D':
+                    if any(abs(row[3]-config.t_min)>1e-7 for row in rows):
+                        raise ValueError('Imported off-initial boundary sets require explicit unit outward normals.')
+                elif side in ('left','right','bottom','top','front','back'):
+                    axis=0 if side in ('left','right') else 1 if side in ('bottom','top') else 2
+                    edge={'left':config.x_min,'right':config.x_max,'bottom':config.y_min,'top':config.y_max,'front':config.z_min,'back':config.z_max}[side]
+                    if any(abs(row[axis]-edge)>1e-7 for row in rows):raise ValueError('Imported off-box boundary sets require explicit unit outward normals.')
+                else:
+                    raise ValueError('Imported off-box boundary sets require explicit unit outward normals.')
         operator = None
         if bc_type == 'Neumann':
-            def operator(x, u, normal=normal):
+            def operator(x, u, normal=normal, sphere_normal=sphere_normal):
                 derivative = torch.autograd.grad(u.sum(), x, create_graph=True, retain_graph=True, allow_unused=True)[0] if u.requires_grad else None
                 if derivative is None:
                     return u.new_zeros((len(x), 1))
-                return (derivative * derivative.new_tensor(normal)).sum(dim=1, keepdim=True)
+                n = sphere_normal(x) if sphere_normal is not None else derivative.new_tensor(normal)
+                return (derivative * n).sum(dim=1, keepdim=True)
         if bc_type=='Custom':
             expression=Expression(config.bc_operators[side],dim,coordinates=config.coordinate_names)
-            def operator(x,u,expression=expression,normal=normal):
-                return expression(x,u,source=config.source,viscosity=config.viscosity,normal=tuple(x.new_tensor(normal)[:,i:i+1] for i in range(x.shape[1])) if isinstance(normal[0],list) else normal)
+            def operator(x,u,expression=expression,normal=normal,sphere_normal=sphere_normal):
+                n = sphere_normal(x) if sphere_normal is not None else tuple(x.new_tensor(normal)[:,i:i+1] for i in range(x.shape[1])) if isinstance(normal[0],list) else normal
+                return expression(x,u,source=config.source,viscosity=config.viscosity,normal=n)
         target=bc_val
         if config.bc_targets.get(side):
             expression=Expression(config.bc_targets[side],dim,target=True,coordinates=config.coordinate_names)
-            def target(x,expression=expression,normal=normal):
-                return expression(x,source=config.source,viscosity=config.viscosity,normal=tuple(x.new_tensor(normal)[:,i:i+1] for i in range(x.shape[1])) if isinstance(normal[0],list) else normal)
+            def target(x,expression=expression,normal=normal,sphere_normal=sphere_normal):
+                n = sphere_normal(x) if sphere_normal is not None else tuple(x.new_tensor(normal)[:,i:i+1] for i in range(x.shape[1])) if isinstance(normal[0],list) else normal
+                return expression(x,source=config.source,viscosity=config.viscosity,normal=n)
         if imported is not None and imported[2] is not None:
             if config.bc_targets.get(side):raise ValueError('Choose imported target values or a target expression, not both.')
             target=torch.tensor(imported[2])
@@ -664,7 +698,7 @@ def _build_pinn(config,*,initial_teacher=None,time_origin=None):
 
 
 def has_custom_physics(config):
-    return bool(config.interior_data or config.boundary_data or config.pde_expression or any(config.bc_targets.values()) or
+    return bool(config.interior_data or config.boundary_data or config.pde_expression or config.parametric_axes or any(config.bc_targets.values()) or
                 any(config.bc_types.get(s,'Dirichlet')=='Custom' for s in config.sides))
 
 

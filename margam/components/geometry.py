@@ -96,6 +96,15 @@ def fluid_spatial_measure(config) -> float:
     return area
 
 
+def _thin_evenly(rows: list[list[float]], count: int) -> list[list[float]]:
+    """Deterministically thin an ordered sequence to ``count`` evenly spaced rows."""
+    total = len(rows)
+    if total <= count:
+        return rows
+    # Exact integer midpoint indexing guarantees strictly increasing indices in [0, total - 1].
+    return [rows[((2 * i + 1) * total) // (2 * count)] for i in range(count)]
+
+
 def sample_fluid_box(lower, upper, count: int, method: str, seed: int, obstacle: dict | None = None) -> list[list[float]]:
     """Sample up to ``count`` points strictly in the fluid region of a bounding box.
 
@@ -153,32 +162,35 @@ def sample_fluid_box(lower, upper, count: int, method: str, seed: int, obstacle:
                     best_rows = cand
                     break
         if not best_rows:
-            # Tiny count where even the smallest non-empty grid exceeds count: subsample uniformly across the full grid.
+            # Tiny count where even the smallest non-empty grid exceeds count: thin evenly across the full grid.
             for probe_side in range(2, max_side + 1):
                 cand = _grid_fluid(probe_side)
                 if cand:
-                    if len(cand) <= count:
-                        best_rows = cand
-                    else:
-                        indices = [int(i * len(cand) / count) for i in range(count)]
-                        best_rows = [cand[idx] for idx in indices]
+                    best_rows = cand if len(cand) <= count else _thin_evenly(cand, count)
                     break
         if not best_rows:
             raise ValueError('No interior points remained outside the solid obstacle; increase point budget or shrink the obstacle.')
         return best_rows
 
     if method in ('hammersley', 'stratified'):
-        oversample = min(100000, max(count, int(math.ceil(count / fluid_frac * 1.15))))
-        raw = sample_box(lower, upper, oversample, method, seed)
-        mask = fluid_mask(raw, obstacle, strict_interior=True)
-        fluid_rows = [row for row, keep in zip(raw, mask) if keep]
-        if not fluid_rows:
-            raise ValueError('No interior points remained outside the solid obstacle; increase point budget or shrink the obstacle.')
-        if len(fluid_rows) > count:
-            # Uniformly stride across the full ordered/stratified sequence so no region of the box is dropped.
-            indices = [int(i * len(fluid_rows) / count) for i in range(count)]
-            return [fluid_rows[idx] for idx in indices]
-        return fluid_rows
+        # Both Hammersley (ordered along axis 0) and stratified DFS leaves are
+        # spatially ordered; oversample and thin evenly across the full sequence
+        # instead of truncating the tail.
+        batch_n = min(100000, max(count, int(math.ceil(count / fluid_frac * 1.25))))
+        valid: list[list[float]] = []
+        for attempt in range(3):
+            attempt_seed = (int(seed) + attempt * 104729) % (2 ** 31)
+            raw = sample_box(lower, upper, batch_n, method, attempt_seed)
+            valid = [row for row, keep in zip(raw, fluid_mask(raw, obstacle, strict_interior=True)) if keep]
+            if len(valid) >= count or batch_n >= 100000:
+                break
+            ratio = (batch_n / max(1, len(valid))) if valid else 2.0
+            batch_n = min(100000, max(batch_n * 2, int(math.ceil(count * ratio * 1.25))))
+        if len(valid) >= count:
+            return _thin_evenly(valid, count)
+        if valid:
+            return valid
+        raise ValueError('No interior points remained outside the solid obstacle; increase point budget or shrink the obstacle.')
 
     # Uniform random: i.i.d. rejection sampling fills exact count with uniform fluid coverage.
     oversample = min(100000, max(count, int(math.ceil(count / fluid_frac * 1.25))))

@@ -37,9 +37,21 @@ def apply_problem_measures(problem,config):
         side_measures=dict(left=dy*dz*dt,right=dy*dz*dt,bottom=dx*dz*dt,top=dx*dz*dt,front=dx*dy*dt,back=dx*dy*dt,
                            initial=spatial_measure,sphere=4.*math.pi*getattr(config,'sphere_radius',.2)**2*dt)
     else:
-        dt=(upper[2]-lower[2]) if config.is_time_dependent and len(lower)>=3 else (upper[1]-lower[1]) if config.is_time_dependent and len(lower)==2 else 1.
+        is_2d_time=bool(config.is_time_dependent and len(lower)>=3)
+        dt=(upper[2]-lower[2]) if is_2d_time else (upper[1]-lower[1]) if config.is_time_dependent and len(lower)==2 else 1.
         problem.measure=spatial_measure*dt*param_vol
-        side_measures=dict.fromkeys(config.sides,1.) if len(lower)==1 else dict(left=upper[1]-lower[1],right=upper[1]-lower[1],bottom=upper[0]-lower[0],top=upper[0]-lower[0])
+        if len(lower)==1:
+            side_measures=dict.fromkeys(config.sides,1.)
+        else:
+            time_factor=dt if is_2d_time else 1.
+            side_measures=dict(
+                left=(upper[1]-lower[1])*time_factor,
+                right=(upper[1]-lower[1])*time_factor,
+                bottom=(upper[0]-lower[0])*time_factor,
+                top=(upper[0]-lower[0])*time_factor,
+            )
+            if getattr(config,'has_obstacle',False):
+                side_measures['cylinder']=2.*math.pi*float(getattr(config,'cylinder_radius',.05))*dt
         if config.is_time_dependent:side_measures['initial']=spatial_measure
     for condition in problem.constraints:
         side=condition.name.split(':',1)[0]

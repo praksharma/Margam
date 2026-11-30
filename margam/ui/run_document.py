@@ -80,8 +80,9 @@ def validate_run(data):
             validate_state(checkpoint,config.dsgnar_settings,config.loss_weights,description)
         require(('fbpinn' in checkpoint)==(config.method=='fbpinn'),'Checkpoint FBPINN method/state mismatch.')
         if config.method=='fbpinn':
+            from ..components.fbpinn_config import total_subdomains
             payload=checkpoint['fbpinn']
-            require(isinstance(payload,dict) and set(payload)=={'version','signature','subdomain_state'} and payload['version']==1 and isinstance(payload['subdomain_state'],list) and 1<=len(payload['subdomain_state'])<=64 and all(type(v) is int and v in (0,1,2) for v in payload['subdomain_state']),'Invalid FBPINN checkpoint metadata.')
+            require(isinstance(payload,dict) and set(payload)=={'version','signature','subdomain_state'} and type(payload['version']) is int and payload['version']==1 and isinstance(payload['subdomain_state'],list) and len(payload['subdomain_state'])==total_subdomains(config) and all(type(v) is int and v in (0,1,2) for v in payload['subdomain_state']),'Invalid FBPINN checkpoint metadata.')
         require(('rba' in checkpoint)==(config.method=='rba'),'Checkpoint RBA method/state mismatch.')
         if config.method=='rba':
             import torch

@@ -207,12 +207,19 @@ class Viewport3D(QWidget):
                     vol_pack = self.dataset.to_3d_grid(self.field_name, mode=mode, time_index=self.time_index)
                     if vol_pack is not None:
                         vxs, vys, vzs, vol = vol_pack
-                        iso_val = eff_lo + float(self.iso_frac) * (eff_hi - eff_lo)
+                        if self.log_scale:
+                            lo_log = math.log10(max(abs(eff_lo), 1e-12))
+                            hi_log = math.log10(max(abs(eff_hi), 1e-12))
+                            iso_val = 10.0 ** (lo_log + float(self.iso_frac) * (hi_log - lo_log))
+                            vol_eval = np.abs(vol)
+                        else:
+                            iso_val = eff_lo + float(self.iso_frac) * (eff_hi - eff_lo)
+                            vol_eval = vol
                         lut = colormap_lut(cmap)
                         lut_idx = int(np.clip(round(self.iso_frac * 255.0), 0, 255))
                         rgb = lut[lut_idx]
                         iso_mesh = marching_tetrahedra(
-                            vxs, vys, vzs, vol, iso_val, self._center, self._scale,
+                            vxs, vys, vzs, vol_eval, iso_val, self._center, self._scale,
                             rgba_color=(int(rgb[0]), int(rgb[1]), int(rgb[2]), int(self.iso_alpha)),
                         )
                         self._meshes.append(iso_mesh)
@@ -221,11 +228,25 @@ class Viewport3D(QWidget):
 
                 if eff_mode == "cloud":
                     pts = self.dataset.spatial_points(self.time_index)
-                    t_lo = eff_lo + float(self.threshold_min_frac) * (eff_hi - eff_lo)
-                    t_hi = eff_lo + float(self.threshold_max_frac) * (eff_hi - eff_lo)
-                    if t_hi < t_lo:
-                        t_lo, t_hi = t_hi, t_lo
-                    keep = np.isfinite(vals_all) & (vals_all >= t_lo - 1e-12) & (vals_all <= t_hi + 1e-12)
+                    if self.log_scale:
+                        lo_log = math.log10(max(abs(eff_lo), 1e-12))
+                        hi_log = math.log10(max(abs(eff_hi), 1e-12))
+                        t_lo = 10.0 ** (lo_log + float(self.threshold_min_frac) * (hi_log - lo_log))
+                        t_hi = 10.0 ** (lo_log + float(self.threshold_max_frac) * (hi_log - lo_log))
+                        if t_hi < t_lo:
+                            t_lo, t_hi = t_hi, t_lo
+                        mag_vals = np.abs(vals_all)
+                        keep = (
+                            np.isfinite(vals_all)
+                            & (mag_vals >= t_lo * (1.0 - 1e-9) - 1e-12)
+                            & (mag_vals <= t_hi * (1.0 + 1e-9) + 1e-12)
+                        )
+                    else:
+                        t_lo = eff_lo + float(self.threshold_min_frac) * (eff_hi - eff_lo)
+                        t_hi = eff_lo + float(self.threshold_max_frac) * (eff_hi - eff_lo)
+                        if t_hi < t_lo:
+                            t_lo, t_hi = t_hi, t_lo
+                        keep = np.isfinite(vals_all) & (vals_all >= t_lo - 1e-12) & (vals_all <= t_hi + 1e-12)
                     if self.clip_axis in ("x", "y", "z"):
                         c_i = ("x", "y", "z").index(self.clip_axis)
                         clo, chi = self._bounds[c_i]

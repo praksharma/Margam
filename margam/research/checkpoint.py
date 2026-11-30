@@ -97,6 +97,10 @@ def validate_optimizer(trainer,state,steps):
     expected=dict(zip(ids,parameters));is_sgd=type(trainer.optimizer) is torch.optim.SGD
     amsgrad={key:bool(group.get('amsgrad',False)) for group in groups for key in group['params']}
     has_momentum={key:bool(group.get('momentum',0)) for group in groups for key in group['params']}
+    if steps==0:
+        require(not state['state'],'Untrained checkpoint cannot contain optimizer state.')
+    elif is_jaxpi2 or not is_sgd or any(has_momentum.values()):
+        require(bool(state['state']),'Trained checkpoint is missing optimizer state.')
     for key,values in state['state'].items():
         require(isinstance(values,dict),'Invalid optimizer parameter state.')
         if is_jaxpi2:
@@ -105,19 +109,27 @@ def validate_optimizer(trainer,state,steps):
             if cfg.optimizer.lower()=='soap':required|={'GG','Q'}
             if cfg.schedule_free:required|={'z','sf_step_count','sf_weight_sum','sf_max_lr'}
             require(set(values)==required,'Invalid Jaxpi2Optimizer state fields.')
-            require(type(values['step']) is int and 0<=values['step']<=steps,'Invalid Jaxpi2Optimizer parameter step.')
+            require(type(values['step']) is int and 1<=values['step']<=steps,'Invalid Jaxpi2Optimizer parameter step.')
             for tname in ('exp_avg','exp_avg_sq',*(('z',) if cfg.schedule_free else ())):
                 val=values[tname]
                 require(isinstance(val,torch.Tensor) and torch.isfinite(val).all().item() and val.shape==expected[key].shape and val.dtype==expected[key].dtype,'Invalid Jaxpi2Optimizer moment/z tensor.')
             require(not (values['exp_avg_sq']<0).any().item(),'Negative second-moment optimizer tensor.')
             if cfg.optimizer.lower()=='soap':
+                param=expected[key]
+                if param.ndim<=1:
+                    expected_dims=[None] if (param.ndim==0 or not cfg.precondition_1d or param.shape[0]>cfg.max_precond_dim) else [param.shape[0]]
+                else:
+                    expected_dims=[s if s<=cfg.max_precond_dim else None for s in param.shape]
                 for mname in ('GG','Q'):
                     mlist=values[mname]
-                    require(isinstance(mlist,list),'Invalid SOAP preconditioner list.')
-                    for mat in mlist:
-                        require(mat is None or (isinstance(mat,torch.Tensor) and mat.ndim==2 and mat.shape[0]==mat.shape[1] and torch.isfinite(mat).all().item()),'Invalid SOAP preconditioner matrix.')
+                    require(isinstance(mlist,list) and len(mlist)==len(expected_dims),'Invalid SOAP preconditioner list.')
+                    for mat,dim in zip(mlist,expected_dims):
+                        if dim is None:
+                            require(mat is None,'Unexpected SOAP preconditioner matrix for unpreconditioned axis.')
+                        else:
+                            require(isinstance(mat,torch.Tensor) and mat.is_floating_point() and mat.ndim==2 and mat.shape==(dim,dim) and torch.isfinite(mat).all().item(),'Invalid SOAP preconditioner matrix.')
             if cfg.schedule_free:
-                require(type(values['sf_step_count']) is int and values['sf_step_count']>=1,'Invalid Schedule-Free step count.')
+                require(type(values['sf_step_count']) is int and values['sf_step_count']==values['step']+1,'Invalid Schedule-Free step count.')
                 require(all(type(values[k]) in (int,float) and math.isfinite(values[k]) and values[k]>=0 for k in ('sf_weight_sum','sf_max_lr')),'Invalid Schedule-Free scalar state.')
             continue
         if is_sgd:
@@ -129,7 +141,7 @@ def validate_optimizer(trainer,state,steps):
         for name,value in values.items():
             require(isinstance(value,torch.Tensor) and torch.isfinite(value).all().item(),'Non-finite or invalid optimizer tensor.')
             if name=='step':
-                require(value.numel()==1 and float(value.item()).is_integer() and 0<=value.item()<=steps,'Invalid optimizer step count.')
+                require(value.dtype!=torch.bool and not value.is_complex() and value.numel()==1 and float(value.item()).is_integer() and 0<=value.item()<=steps,'Invalid optimizer step count.')
             else:
                 require(value.shape==expected[key].shape and value.dtype==expected[key].dtype,'Optimizer tensor shape/dtype mismatch.')
                 if name in ('exp_avg_sq','max_exp_avg_sq'):

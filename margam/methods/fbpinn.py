@@ -140,6 +140,19 @@ class FiniteBasisNetwork(nn.Module):
         return True
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        state_key = prefix + 'subdomain_state'
+        if state_key in state_dict:
+            incoming = state_dict[state_key]
+            if (
+                not isinstance(incoming, torch.Tensor)
+                or incoming.ndim != 1
+                or incoming.shape != (self.num_subdomains,)
+                or incoming.dtype != torch.int64
+            ):
+                raise ValueError('Invalid FBPINN subdomain states in state_dict.')
+            vals = incoming.detach().cpu().tolist()
+            if any(v not in (STATE_INACTIVE, STATE_ACTIVE, STATE_FIXED) for v in vals):
+                raise ValueError('Invalid FBPINN subdomain states in state_dict.')
         super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
         self._states_cache = tuple(int(v) for v in self.subdomain_state.detach().cpu().tolist())
 
@@ -255,6 +268,7 @@ def build_fbpinn_network(config, single_builder):
         coarse_network=coarse,
     )
     network._margam_spec = deepcopy(dict(
+        type='fbpinn',
         method='fbpinn',
         base_type=base_spec['type'],
         base_options=base_spec['options'],
@@ -325,8 +339,11 @@ class FiniteBasisPINN(PINN):
         self._subdomain_slices = [multi[idx] for multi in self.network.multi_indices]
 
     def _point_membership(self, points):
-        """Return (N, M) bool tensor of points inside each subdomain's support box."""
+        """Return (N, M) bool tensor of points inside each subdomain's active support."""
         x_st = points[:, :self.network.d_st]
+        if self.network.window in ('cosine_sq', 'cosine'):
+            with torch.no_grad():
+                return self.network.unnormalized_windows(x_st) > 0.0
         eps = 1e-12 if self.dtype == torch.float64 else 1e-6
         lo = self.network.support_lo.unsqueeze(0) - eps
         hi = self.network.support_hi.unsqueeze(0) + eps
@@ -342,11 +359,9 @@ class FiniteBasisPINN(PINN):
             for param in self.network.coarse_network.parameters():
                 param.requires_grad_(True)
 
-    def _apply_schedule(self, step):
+    def _states_for_step(self, step):
         if self.settings['schedule'] == 'simultaneous':
-            self.network.set_subdomain_states([STATE_ACTIVE] * self.network.num_subdomains)
-            self._sync_requires_grad()
-            return None
+            return None, [STATE_ACTIVE] * self.network.num_subdomains
         frontier = min(self.total_slices - 1, step // self.settings['active_steps'])
         freeze = self.settings['freeze_completed']
         states = []
@@ -357,6 +372,10 @@ class FiniteBasisPINN(PINN):
                 states.append(STATE_ACTIVE)
             else:
                 states.append(STATE_FIXED if freeze else STATE_ACTIVE)
+        return frontier, states
+
+    def _apply_schedule(self, step):
+        frontier, states = self._states_for_step(step)
         self.network.set_subdomain_states(states)
         self._sync_requires_grad()
         return frontier
@@ -463,15 +482,20 @@ class FiniteBasisPINN(PINN):
             raise ValueError('FBPINN currently requires fixed points and mean MSE; resampling is not supported.')
         self.network.train()
         for _ in range(iterations):
+            prev_states = self.network._states_cache
             frontier = self._apply_schedule(self.iter)
             self.optimiser.zero_grad(set_to_none=True)
             terms = self.compute_losses() if frontier is None else self._progressive_losses(frontier)
             total = weighted_loss(terms, self.weights)
             if any(not torch.isfinite(value).item() for value in [*terms.values(), total]):
+                self.network.set_subdomain_states(prev_states)
+                self._sync_requires_grad()
                 raise FloatingPointError('Non-finite FBPINN loss; no optimiser step was taken.')
             total.backward()
             if any(p.grad is not None and not torch.isfinite(p.grad).all() for p in self.network.parameters()):
                 self.optimiser.zero_grad(set_to_none=True)
+                self.network.set_subdomain_states(prev_states)
+                self._sync_requires_grad()
                 raise FloatingPointError('Non-finite FBPINN gradient; no optimiser step was taken.')
             self.optimiser.step()
             self.iter += 1
@@ -593,6 +617,10 @@ class FiniteBasisPINN(PINN):
             or any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in totals)
         ):
             raise ValueError('Invalid FBPINN checkpoint history.')
+
+        _, expected_sub_state = self._states_for_step(max(steps - 1, 0))
+        if sub_state != expected_sub_state:
+            raise ValueError('FBPINN checkpoint subdomain states disagree with the configured schedule and step count.')
 
         # Snapshot full trainer state for atomic rollback on any failure.
         snapshot_network = deepcopy(self.network.state_dict())

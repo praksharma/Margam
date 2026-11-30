@@ -89,183 +89,194 @@ def _convex_hull_2d(pts: np.ndarray) -> np.ndarray:
 
 
 def _points_in_convex_hull_2d(hull: np.ndarray, queries: np.ndarray) -> np.ndarray:
-    if len(hull) < 3:
-        return np.zeros(len(queries), dtype=bool)
+    m = len(queries)
+    if len(hull) < 3 or m == 0:
+        return np.zeros(m, dtype=bool)
+    finite_q = np.all(np.isfinite(queries), axis=1)
+    span = float(np.max(np.ptp(hull, axis=0)))
+    if not math.isfinite(span) or span <= 0.0:
+        return np.zeros(m, dtype=bool)
     a = hull
     b = np.roll(hull, -1, axis=0)
+    area = 0.5 * float(np.sum(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]))
+    if area <= 1e-14 * span * span:
+        return np.zeros(m, dtype=bool)
     edge = b - a
-    scale = max(1.0, float(np.max(np.abs(edge))))
-    tol = 1e-10 * scale * scale
+    edge_len = np.hypot(edge[:, 0], edge[:, 1])
+    tol = 1e-10 * edge_len * span
     # (M, H) cross products for every query against every CCW hull edge
     dx = queries[:, None, 0] - a[None, :, 0]
     dy = queries[:, None, 1] - a[None, :, 1]
     c = edge[None, :, 0] * dy - edge[None, :, 1] * dx
-    return np.all(c >= -tol, axis=1)
+    return finite_q & np.all(c >= -tol[None, :], axis=1)
 
 
-def _convex_hull_3d_planes(pts: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
-    """Pure-NumPy 3D Quickhull returning outward unit face planes ``(normals, offsets)``.
+def _convex_hull_3d_planes(pts: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, float] | None:
+    """Compute outward unit face normals & offsets of the 3D convex hull in pure NumPy.
 
-    Returns ``None`` for degenerate (<4, collinear, or coplanar) 3D point clouds.
+    Returns ``(normals_Fx3, offsets_F, origin_3, scale)`` in normalized coordinates
+    ``(pts - origin) / scale``, or ``None`` if the cloud is degenerate (< 4 non-coplanar points).
     """
-    p = np.unique(np.asarray(pts, dtype=np.float64), axis=0)
-    n = len(p)
-    if n < 4:
+    finite = pts[np.all(np.isfinite(pts), axis=1)]
+    if len(finite) < 4:
         return None
-    span = np.max(p, axis=0) - np.min(p, axis=0)
-    scale = float(np.max(span))
-    if scale <= 1e-12:
+    lo = np.min(finite, axis=0)
+    hi = np.max(finite, axis=0)
+    span = float(np.max(hi - lo))
+    if not math.isfinite(span) or span <= 0.0:
         return None
-    tol = 1e-9 * scale
-
-    # Build initial non-degenerate tetrahedron (i0, i1, i2, i3).
-    axis = int(np.argmax(span))
-    i0 = int(np.argmin(p[:, axis]))
-    i1 = int(np.argmax(p[:, axis]))
-    if i0 == i1:
-        return None
-    edge01 = p[i1] - p[i0]
-    edge01_norm = float(np.linalg.norm(edge01))
-    if edge01_norm <= tol:
-        return None
-    cross_line = np.cross(p - p[i0], edge01)
-    line_dist = np.linalg.norm(cross_line, axis=1) / edge01_norm
-    i2 = int(np.argmax(line_dist))
-    if float(line_dist[i2]) <= tol:
+    P = np.unique((finite - lo[None, :]) / span, axis=0)
+    if len(P) < 4:
         return None
 
-    base_normal = np.cross(p[i1] - p[i0], p[i2] - p[i0])
-    base_norm = float(np.linalg.norm(base_normal))
-    if base_norm <= 1e-15:
+    # Build initial non-degenerate tetrahedron
+    i0 = int(np.argmin(P[:, 0]))
+    d0 = np.sum((P - P[i0]) ** 2, axis=1)
+    i1 = int(np.argmax(d0))
+    if float(d0[i1]) <= 1e-24:
         return None
-    base_normal /= base_norm
-    plane_dist = np.abs((p - p[i0]) @ base_normal)
-    i3 = int(np.argmax(plane_dist))
-    if float(plane_dist[i3]) <= tol:
+    v01 = (P[i1] - P[i0]) / math.sqrt(float(d0[i1]))
+    d1 = np.sum(np.cross(P - P[i0], v01) ** 2, axis=1)
+    i2 = int(np.argmax(d1))
+    if float(d1[i2]) <= 1e-24:
+        return None
+    n012 = np.cross(P[i1] - P[i0], P[i2] - P[i0])
+    n012_norm = float(np.linalg.norm(n012))
+    if n012_norm <= 1e-14:
+        return None
+    n012 = n012 / n012_norm
+    d2 = np.abs((P - P[i0]) @ n012)
+    i3 = int(np.argmax(d2))
+    if float(d2[i3]) <= 1e-12:
         return None
 
-    centroid = 0.25 * (p[i0] + p[i1] + p[i2] + p[i3])
+    c0 = 0.25 * (P[i0] + P[i1] + P[i2] + P[i3])
+    eps_hull = 1e-10
 
     def make_face(a: int, b: int, c: int):
-        normal = np.cross(p[b] - p[a], p[c] - p[a])
-        norm = float(np.linalg.norm(normal))
-        if norm <= 1e-15:
+        n = np.cross(P[b] - P[a], P[c] - P[a])
+        nrm = float(np.linalg.norm(n))
+        if nrm <= 1e-14:
             return None
-        normal = normal / norm
-        if float((p[a] - centroid) @ normal) < 0.0:
+        n = n / nrm
+        if float(np.dot(n, c0 - P[a])) > 0.0:
             b, c = c, b
-            normal = -normal
-        offset = float(p[a] @ normal)
-        return [a, b, c, normal, offset, np.empty(0, dtype=np.int64)]
+            n = -n
+        offset = float(np.dot(n, P[a]))
+        return [a, b, c, n, offset, np.empty(0, dtype=np.int64)]
 
-    faces = []
-    for tri in ((i0, i1, i2), (i0, i1, i3), (i0, i2, i3), (i1, i2, i3)):
-        face = make_face(*tri)
-        if face is None:
-            return None
-        faces.append(face)
-
-    remaining = np.ones(n, dtype=bool)
-    remaining[[i0, i1, i2, i3]] = False
-    cand = np.where(remaining)[0]
-    for face in faces:
-        if len(cand) == 0:
-            break
-        dists = p[cand] @ face[3] - face[4]
-        out_mask = dists > tol
-        if np.any(out_mask):
-            face[5] = cand[out_mask]
-            cand = cand[~out_mask]
-
-    while True:
-        pivot = None
-        for face in faces:
-            if len(face[5]) > 0:
-                pivot = face
-                break
-        if pivot is None:
-            break
-        out_idx = pivot[5]
-        dists = p[out_idx] @ pivot[3] - pivot[4]
-        apex = int(out_idx[int(np.argmax(dists))])
-        apex_pt = p[apex]
-
-        visible = [face for face in faces if float(apex_pt @ face[3] - face[4]) > tol]
-        if not visible:
-            pivot[5] = np.empty(0, dtype=np.int64)
-            continue
-
-        visible_ids = {id(face) for face in visible}
-        visible_edges = set()
-        for face in visible:
-            a, b, c = face[0], face[1], face[2]
-            visible_edges.add((a, b))
-            visible_edges.add((b, c))
-            visible_edges.add((c, a))
-        horizon = [(u, v) for (u, v) in visible_edges if (v, u) not in visible_edges]
-
-        reassigned_chunks = [face[5] for face in visible if len(face[5]) > 0]
-        pool = np.unique(np.concatenate(reassigned_chunks)) if reassigned_chunks else np.empty(0, dtype=np.int64)
-        pool = pool[pool != apex]
-
-        faces = [face for face in faces if id(face) not in visible_ids]
-        new_faces = []
-        for u, v in horizon:
-            nf = make_face(u, v, apex)
-            if nf is not None:
-                new_faces.append(nf)
-        for nf in new_faces:
-            if len(pool) == 0:
-                break
-            d_pool = p[pool] @ nf[3] - nf[4]
-            mask = d_pool > tol
-            if np.any(mask):
-                nf[5] = pool[mask]
-                pool = pool[~mask]
-        faces.extend(new_faces)
-
+    faces = [
+        f
+        for f in (
+            make_face(i0, i1, i2),
+            make_face(i0, i1, i3),
+            make_face(i0, i2, i3),
+            make_face(i1, i2, i3),
+        )
+        if f is not None
+    ]
     if len(faces) < 4:
         return None
-    normals = np.vstack([face[3] for face in faces])
-    offsets = np.array([face[4] for face in faces], dtype=np.float64)
-    return normals, offsets
+
+    used = {i0, i1, i2, i3}
+
+    def assign_outside(target_faces: list, cand_idx: np.ndarray):
+        if len(cand_idx) == 0 or not target_faces:
+            return
+        normals_mat = np.vstack([f[3] for f in target_faces])
+        offsets_vec = np.array([f[4] for f in target_faces], dtype=np.float64)
+        dists = P[cand_idx] @ normals_mat.T - offsets_vec[None, :]
+        best_f = np.argmax(dists, axis=1)
+        best_d = dists[np.arange(len(cand_idx)), best_f]
+        keep = best_d > eps_hull
+        if not np.any(keep):
+            return
+        kept_pts = cand_idx[keep]
+        kept_f = best_f[keep]
+        for fi, face in enumerate(target_faces):
+            sel = kept_pts[kept_f == fi]
+            if len(sel) > 0:
+                face[5] = sel if len(face[5]) == 0 else np.concatenate([face[5], sel])
+
+    rem = np.array([i for i in range(len(P)) if i not in used], dtype=np.int64)
+    assign_outside(faces, rem)
+
+    max_iters = max(256, 4 * len(P))
+    for _ in range(max_iters):
+        pick = next((idx for idx, f in enumerate(faces) if len(f[5]) > 0), None)
+        if pick is None:
+            break
+        seed_face = faces[pick]
+        cand = seed_face[5]
+        dists = P[cand] @ seed_face[3] - seed_face[4]
+        apex = int(cand[int(np.argmax(dists))])
+        if apex in used:
+            seed_face[5] = cand[cand != apex]
+            continue
+        used.add(apex)
+
+        visible_idx = [
+            fi for fi, f in enumerate(faces) if float(np.dot(P[apex], f[3]) - f[4]) > 1e-12
+        ]
+        if not visible_idx or len(visible_idx) == len(faces):
+            seed_face[5] = cand[cand != apex]
+            continue
+
+        visible_set = set(visible_idx)
+        vis_edges: set[tuple[int, int]] = set()
+        orphan_chunks: list[np.ndarray] = []
+        for fi in visible_idx:
+            vf = faces[fi]
+            a, b, c = vf[0], vf[1], vf[2]
+            vis_edges.add((a, b))
+            vis_edges.add((b, c))
+            vis_edges.add((c, a))
+            if len(vf[5]) > 0:
+                orphan_chunks.append(vf[5])
+
+        horizon = [(u, v) for (u, v) in vis_edges if (v, u) not in vis_edges]
+        new_faces = [nf for u, v in horizon if (nf := make_face(u, v, apex)) is not None]
+        if len(new_faces) != len(horizon) or len(new_faces) < 3:
+            seed_face[5] = cand[cand != apex]
+            continue
+
+        faces = [f for fi, f in enumerate(faces) if fi not in visible_set]
+        faces.extend(new_faces)
+        if orphan_chunks:
+            orphans = np.unique(np.concatenate(orphan_chunks))
+            orphans = np.array([int(i) for i in orphans if int(i) not in used], dtype=np.int64)
+            assign_outside(faces, orphans)
+
+    normals_out = np.vstack([f[3] for f in faces])
+    offsets_out = np.array([f[4] for f in faces], dtype=np.float64)
+    return normals_out, offsets_out, lo, span
 
 
 def _points_in_convex_hull_3d(pts: np.ndarray, queries: np.ndarray) -> np.ndarray:
-    planes = _convex_hull_3d_planes(pts)
-    if planes is None:
-        return np.zeros(len(queries), dtype=bool)
-    normals, offsets = planes
-    scale = max(1.0, float(np.max(np.abs(offsets))))
-    tol = 1e-8 * scale
-    # Chunk query half-space dot products to bound memory on large query sets.
-    valid = np.empty(len(queries), dtype=bool)
-    for start in range(0, len(queries), 1024):
-        chunk = queries[start : start + 1024]
-        valid[start : start + len(chunk)] = np.all(chunk @ normals.T <= offsets[None, :] + tol, axis=1)
+    m = len(queries)
+    if m == 0 or len(pts) < 4:
+        return np.zeros(m, dtype=bool)
+    hull = _convex_hull_3d_planes(pts)
+    if hull is None:
+        return np.zeros(m, dtype=bool)
+    normals, offsets, lo, span = hull
+    finite = pts[np.all(np.isfinite(pts), axis=1)]
+    hi = np.max(finite, axis=0)
+    bbox_tol = 1e-9 * np.maximum(hi - lo, 1e-12 * span)
+    in_bbox = np.all(np.isfinite(queries), axis=1) & np.all(
+        (queries >= lo - bbox_tol) & (queries <= hi + bbox_tol), axis=1
+    )
+    valid = np.zeros(m, dtype=bool)
+    cand_idx = np.where(in_bbox)[0]
+    if len(cand_idx) == 0:
+        return valid
+    qn = (queries[cand_idx] - lo[None, :]) / span
+    for start in range(0, len(cand_idx), 1024):
+        sl = slice(start, start + 1024)
+        qb = qn[sl]
+        inside = np.all(qb @ normals.T <= offsets[None, :] + 1e-9, axis=1)
+        valid[cand_idx[sl]] = inside
     return valid
-
-
-def _cluster_physical_times(t_col: np.ndarray) -> tuple[np.ndarray, list[np.ndarray]]:
-    """Partition timestamps into strictly disjoint sorted frames using local float64 roundoff tolerance."""
-    t_arr = np.asarray(t_col, dtype=np.float64)
-    n = len(t_arr)
-    if n == 0:
-        return np.asarray([], dtype=np.float64), []
-    order = np.argsort(t_arr, kind="mergesort")
-    sorted_t = t_arr[order]
-    clusters = np.zeros(n, dtype=np.int64)
-    if n > 1:
-        eps = float(np.finfo(np.float64).eps)
-        local_scale = np.maximum(1.0, np.maximum(np.abs(sorted_t[:-1]), np.abs(sorted_t[1:])))
-        tol_pair = np.maximum(1e-12, 64.0 * eps * local_scale)
-        clusters[1:] = np.cumsum(np.diff(sorted_t) > tol_pair)
-    labels = np.empty(n, dtype=np.int64)
-    labels[order] = clusters
-    n_frames = int(clusters[-1]) + 1
-    frame_indices = [np.where(labels == k)[0] for k in range(n_frames)]
-    times = np.array([float(np.mean(t_arr[idx])) for idx in frame_indices], dtype=np.float64)
-    return times, frame_indices
 
 
 def _scattered_interp(
@@ -307,12 +318,18 @@ def _scattered_interp(
     else:
         lo = np.min(pts_arr, axis=0)
         hi = np.max(pts_arr, axis=0)
-        tol = np.maximum(1e-12, 1e-9 * (hi - lo))
-        valid = np.all((qf >= lo - tol) & (qf <= hi + tol), axis=1)
+        span = float(np.max(hi - lo))
+        tol = 1e-9 * np.maximum(hi - lo, 1e-12 * max(span, 1e-30))
+        valid = np.all(np.isfinite(qf), axis=1) & np.all((qf >= lo - tol) & (qf <= hi + tol), axis=1)
 
     valid_idx = np.where(valid)[0]
     if len(valid_idx) == 0:
         return out.reshape(lead_shape)
+
+    span = float(np.max(np.ptp(pts_arr, axis=0)))
+    scale = span if (math.isfinite(span) and span > 0.0) else 1.0
+    exact_tol2 = (1e-12 * scale) ** 2
+    floor_d2 = max(exact_tol2, 1e-300)
 
     k = min(8, len(pts_arr))
     for start in range(0, len(valid_idx), 512):
@@ -327,14 +344,14 @@ def _scattered_interp(
         else:
             d2_k = d2
             v_k = np.broadcast_to(vals_arr[None, :], (len(qb), len(vals_arr)))
-        exact = d2_k <= 1e-24
+        exact = d2_k <= exact_tol2
         has_exact = np.any(exact, axis=1)
-        weights = 1.0 / np.maximum(d2_k, 1e-24)
+        weights = 1.0 / np.maximum(d2_k, floor_d2)
         pred = np.sum(weights * v_k, axis=1) / np.sum(weights, axis=1)
         if np.any(has_exact):
             ex_rows = np.where(has_exact)[0]
-            first_match = np.argmax(exact[ex_rows], axis=1)
-            pred[ex_rows] = v_k[ex_rows, first_match]
+            best_match = np.argmin(d2_k[ex_rows], axis=1)
+            pred[ex_rows] = v_k[ex_rows, best_match]
         out[batch_ids] = pred
     return out.reshape(lead_shape)
 
@@ -351,6 +368,38 @@ DISPLAY_MODES: tuple[tuple[str, str], ...] = (
 )
 
 
+def _cluster_physical_times(t_col: np.ndarray) -> np.ndarray:
+    """Group physical timestamps with scale-local pairwise tolerance.
+
+    Handles both multi-scale wide ranges (e.g. ``[0, 0.05, 1e8]``) and
+    micro-scale intervals (e.g. ``[0, 5e-13, 1e-12]``) without merging distinct
+    frames while absorbing float64 arithmetic roundoff within a frame.
+    """
+    vals = np.asarray(t_col, dtype=np.float64)
+    n = len(vals)
+    if n == 0:
+        return np.empty(0, dtype=np.int64)
+    order = np.argsort(vals, kind="mergesort")
+    sorted_t = vals[order]
+    clusters = np.zeros(n, dtype=np.int64)
+    if n > 1:
+        finite = sorted_t[np.isfinite(sorted_t)]
+        ptp = float(np.ptp(finite)) if len(finite) > 0 else 0.0
+        zero_tol = 8.0 * float(np.finfo(np.float64).eps) * min(ptp, 1.0)
+        a = sorted_t[:-1]
+        b = sorted_t[1:]
+        both_finite = np.isfinite(a) & np.isfinite(b)
+        pair_scale = np.maximum(np.abs(a), np.abs(b))
+        pair_tol = np.maximum(1e-11 * pair_scale, zero_tol)
+        diff = np.where(both_finite, b - a, np.inf)
+        same_inf = (~both_finite) & (a == b)
+        splits = (~same_inf) & (diff > pair_tol)
+        clusters[1:] = np.cumsum(splits)
+    result = np.empty(n, dtype=np.int64)
+    result[order] = clusters
+    return result
+
+
 def _detect_regular_grid(spatial_points: np.ndarray, tol: float = 1e-7):
     """Detect whether ``spatial_points`` (N, d) form a complete Cartesian grid.
 
@@ -359,41 +408,54 @@ def _detect_regular_grid(spatial_points: np.ndarray, tol: float = 1e-7):
     rows into C-order over ``(axis_0, axis_1, ...)``, or ``(None, None)`` if the
     points are unstructured or missing obstacle cutouts.
     """
+    from ..components.prepared_data import cluster_1d
+
     n_pts, dim = spatial_points.shape
-    if n_pts == 0 or dim not in (1, 2, 3):
+    if n_pts == 0 or dim not in (1, 2, 3) or not np.isfinite(spatial_points).all():
         return None, None
-    axes = []
-    rounded_cols = []
+    shape_list: list[int] = []
+    bin_cols: list[np.ndarray] = []
     for d in range(dim):
         col = spatial_points[:, d]
-        span = float(np.max(col) - np.min(col))
-        scale = max(span, 1.0)
-        decimals = max(0, min(10, int(round(-math.log10(tol * scale)))))
-        rounded = np.round(col, decimals=decimals)
-        uniq = np.unique(rounded)
-        if len(uniq) < 2:
+        lo = float(np.min(col))
+        hi = float(np.max(col))
+        span = hi - lo
+        if span <= 0.0:
             return None, None
-        axes.append(uniq)
-        rounded_cols.append(rounded)
+        norm_col = (col - lo) / span
+        bins = cluster_1d(norm_col, tol)
+        n_axis = int(bins.max()) + 1
+        if n_axis < 2:
+            return None, None
+        shape_list.append(n_axis)
+        bin_cols.append(bins)
     expected = 1
-    for ax in axes:
-        expected *= len(ax)
+    for n_axis in shape_list:
+        expected *= n_axis
     if expected != n_pts:
         return None, None
     # Verify uniqueness of grid index tuples and compute C-order permutation.
-    keys = tuple(rounded_cols[d] for d in reversed(range(dim)))
+    keys = tuple(bin_cols[d] for d in reversed(range(dim)))
     order = np.lexsort(keys)
-    sorted_pts = np.column_stack([c[order] for c in rounded_cols])
-    if len(np.unique(sorted_pts, axis=0)) != n_pts:
+    sorted_bins = np.column_stack([c[order] for c in bin_cols])
+    if len(np.unique(sorted_bins, axis=0)) != n_pts:
         return None, None
-    # Exact values from sorted points along each axis
+    # Exact values from sorted points along each axis; verify rows align across slices
     exact_axes = []
-    shape = tuple(len(ax) for ax in axes)
+    shape = tuple(shape_list)
     reshaped = spatial_points[order].reshape(shape + (dim,))
     for d in range(dim):
-        sl = [0] * dim
-        sl[d] = slice(None)
-        exact_axes.append(reshaped[tuple(sl) + (d,)].copy())
+        other_axes = tuple(i for i in range(dim) if i != d)
+        axis_vals = np.mean(reshaped[..., d], axis=other_axes) if other_axes else reshaped[..., d].copy()
+        span = float(axis_vals[-1] - axis_vals[0])
+        if span <= 0.0:
+            return None, None
+        broadcast_shape = [1] * dim
+        broadcast_shape[d] = shape[d]
+        max_dev = float(np.max(np.abs(reshaped[..., d] - axis_vals.reshape(broadcast_shape))))
+        if max_dev > max(10.0 * tol * span, 1e-12 * max(abs(float(axis_vals[0])), abs(float(axis_vals[-1])), span)):
+            return None, None
+        exact_axes.append(np.asarray(axis_vals, dtype=np.float64))
     return tuple(exact_axes), order
 
 
@@ -455,7 +517,16 @@ class SolutionDataset:
         )
 
         if self.time_index_col is not None and n > 0:
-            self.times, self._frame_indices = _cluster_physical_times(self.points[:, self.time_index_col])
+            t_col = self.points[:, self.time_index_col]
+            clusters = _cluster_physical_times(t_col)
+            n_frames = int(clusters.max()) + 1
+            self._frame_indices: list[np.ndarray] = [
+                np.where(clusters == k)[0] for k in range(n_frames)
+            ]
+            self.times = np.array(
+                [float(np.mean(t_col[idx])) for idx in self._frame_indices],
+                dtype=np.float64,
+            )
         else:
             self.times = np.asarray([], dtype=np.float64)
             self._frame_indices = [np.arange(n, dtype=np.int64)]
@@ -534,14 +605,20 @@ class SolutionDataset:
         axes, _ = self.frame_grid(time_index)
         return axes is not None
 
-    def available_fields(self) -> list[str]:
+    def available_fields(self, time_index: int | None = None) -> list[str]:
         names = list(self.fields.keys())
         if self.has_vector_2d:
             names.append(DERIVED_SPEED)
             if self.spatial_dim == 2:
                 names.append(DERIVED_VORTICITY_2D)
-        if self.has_vector_3d and self.is_regular_grid(0):
-            names.append(DERIVED_VORTICITY_3D)
+        if self.has_vector_3d:
+            regular = (
+                self.is_regular_grid(time_index)
+                if time_index is not None
+                else all(self.is_regular_grid(i) for i in range(self.num_frames))
+            )
+            if regular:
+                names.append(DERIVED_VORTICITY_3D)
         return names
 
     def raw_field_names(self) -> list[str]:
@@ -966,7 +1043,11 @@ class SolutionDataset:
             b_vals = baseline.fields[name]
             if not np.isfinite(a_vals).all() or not np.isfinite(b_vals).all():
                 raise ValueError(f"Field '{name}' contains non-finite values; difference cannot be computed.")
-            diff_fields[name] = a_vals - b_vals
+            with np.errstate(over="ignore", invalid="ignore"):
+                diff = a_vals - b_vals
+            if not np.isfinite(diff).all():
+                raise ValueError(f"Field '{name}' difference overflowed to non-finite values.")
+            diff_fields[name] = diff
         return SolutionDataset(
             points=self.points.copy(),
             coordinate_names=self.coordinate_names,
