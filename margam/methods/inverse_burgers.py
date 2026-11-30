@@ -58,14 +58,16 @@ class InverseBurgersPINN(PINN):
         state=super().training_state();state['inverse']=dict(settings=deepcopy(self.inverse_signature),history=deepcopy(self.inverse_history));return state
 
     def load_training_state(self,state):
+        self._require_compiled()
         payload=state.get('inverse') if isinstance(state,dict) else None
         if not isinstance(payload,dict) or set(payload)!={'settings','history'} or payload['settings']!=self.inverse_signature:raise ValueError('Inverse settings/objective differ from this checkpoint.')
         history=payload['history'];steps=state.get('iter')
         if type(steps) is not int or not isinstance(history,list) or len(history)!=steps or any(not isinstance(row,dict) or set(row)!={'step','lambda_1','lambda_2'} or type(row['step']) is not int or row['step']!=i+1 or any(type(row[k]) not in (int,float) or not math.isfinite(row[k]) for k in ('lambda_1','lambda_2')) or row['lambda_2']<=0 for i,row in enumerate(history)):raise ValueError('Invalid inverse parameter history.')
-        weights=state.get('network',{})
+        weights=state.get('network')
+        if not isinstance(weights,dict):raise ValueError('Invalid learned coefficient checkpoint.')
         for key in ('lambda_1','log_lambda_2'):
             value=weights.get(key)
-            if not isinstance(value,torch.Tensor) or value.shape!=torch.Size([]) or not torch.isfinite(value):raise ValueError('Invalid learned coefficient checkpoint.')
+            if not isinstance(value,torch.Tensor) or not value.is_floating_point() or value.shape!=torch.Size([]) or not torch.isfinite(value).item():raise ValueError('Invalid learned coefficient checkpoint.')
         physical=dict(lambda_1=weights['lambda_1'].item(),lambda_2=weights['log_lambda_2'].exp().item())
         if not math.isfinite(physical['lambda_2']) or physical['lambda_2']<=0 or history and any(not math.isclose(history[-1][key],physical[key],rel_tol=1e-6,abs_tol=1e-9) for key in physical):raise ValueError('Coefficient history differs from the saved parameters.')
         baseline={key:value for key,value in state.items() if key!='inverse'}

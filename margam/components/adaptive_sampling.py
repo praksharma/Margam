@@ -195,13 +195,13 @@ class AdaptiveSampler:
             candidates={tuple(row) for row in self.candidate_pool.detach().cpu().tolist()}
             if any(tuple(row) not in candidates for row in interior.detach().cpu().tolist()):
                 raise ValueError('Importance checkpoint contains draws outside the fixed candidate pool.')
+        if self.settings['method']=='importance' and history:
+            if not isinstance(weights,torch.Tensor) or weights.shape!=(count,1) or weights.dtype!=model.dtype or not torch.isfinite(weights).all() or (weights<=0).any() or (weights>1/(1-self.settings['mixture'])+1e-4).any():raise ValueError('Invalid importance weights.')
+        elif weights is not None:raise ValueError('Unexpected importance weights.')
         if self.boundary_anchors is not None:
             n=len(self.boundary_anchors);start=self.initial_count-n if self.settings['method']=='rar' else len(points)-n
             if not torch.equal(points[start:start+n].to(self.boundary_anchors.device),self.boundary_anchors):raise ValueError('Adaptive checkpoint changed fixed boundary PDE anchors.')
             if weights is not None and not torch.equal(weights[-n:],torch.ones_like(weights[-n:])):raise ValueError('Boundary PDE anchors need unit importance weights.')
-        if self.settings['method']=='importance' and history:
-            if not isinstance(weights,torch.Tensor) or weights.shape!=(count,1) or weights.dtype!=model.dtype or not torch.isfinite(weights).all() or (weights<=0).any() or (weights>1/(1-self.settings['mixture'])+1e-4).any():raise ValueError('Invalid importance weights.')
-        elif weights is not None:raise ValueError('Unexpected importance weights.')
         return points.to(model.device).detach().clone(),None if weights is None else weights.to(model.device).detach().clone(),deepcopy(history)
 
 

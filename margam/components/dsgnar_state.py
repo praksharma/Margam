@@ -17,6 +17,11 @@ def validate_state(state,settings,initial_weights,configuration=None):
     if isinstance(payload.get('configuration'),dict):
         payload['configuration'].pop('fbpinn_settings',None)
         if isinstance(payload['configuration'].get('dsgnar_settings'),dict):payload['configuration']['dsgnar_settings'].setdefault('stage_grace',0)
+        if isinstance(configuration,dict):
+            for key,val in (('z_min',0.),('z_max',1.),('sphere_x',.5),('sphere_y',.5),('sphere_z',.5),('sphere_radius',.2),('parametric_axes',())):
+                if key in configuration:payload['configuration'].setdefault(key,val)
+            if isinstance(payload['configuration'].get('parametric_axes'),list) and isinstance(configuration.get('parametric_axes'),tuple):
+                payload['configuration']['parametric_axes']=tuple(payload['configuration']['parametric_axes'])
     if isinstance(configuration,dict):
         configuration=deepcopy(configuration);configuration.pop('fbpinn_settings',None)
         if isinstance(configuration.get('dsgnar_settings'),dict):configuration['dsgnar_settings'].setdefault('stage_grace',0)

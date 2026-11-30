@@ -70,12 +70,18 @@ class ResidualAttentionPINN(PINN):
         state=super().training_state();state['rba']=deepcopy(dict(settings=self.signature,attention=self.attention));return state
 
     def load_training_state(self,state):
+        self._require_compiled()
         if isinstance(state,dict) and isinstance(state.get('rba'),dict) and isinstance(state['rba'].get('settings'),dict) and isinstance(state['rba']['settings'].get('configuration'),dict):
-            state=deepcopy(state)
-            if 'bc_weights' in self.configuration:state['rba']['settings']['configuration'].setdefault('bc_weights',{})
-            if 'inverse_settings' in self.configuration:state['rba']['settings']['configuration'].setdefault('inverse_settings',dict(lambda_1=0.,log_lambda_2=-6.))
-            if 'pde_points' in self.signature.get('configuration',{}):state['rba']['settings']['configuration'].setdefault('pde_points','interior')
-        self._require_compiled();payload=state.get('rba') if isinstance(state,dict) else None
+            state=deepcopy(state);cfg=state['rba']['settings']['configuration']
+            for key in ('dsgnar_settings','fbpinn_settings'):cfg.pop(key,None)
+            if 'bc_weights' in self.configuration:cfg.setdefault('bc_weights',{})
+            if 'inverse_settings' in self.configuration:cfg.setdefault('inverse_settings',dict(lambda_1=0.,log_lambda_2=-6.))
+            if 'pde_points' in self.signature.get('configuration',{}):cfg.setdefault('pde_points','interior')
+            for key,val in (('z_min',0.),('z_max',1.),('sphere_x',.5),('sphere_y',.5),('sphere_z',.5),('sphere_radius',.2),('parametric_axes',())):
+                if key in self.configuration:cfg.setdefault(key,val)
+            if isinstance(cfg.get('parametric_axes'),list) and isinstance(self.configuration.get('parametric_axes'),tuple):
+                cfg['parametric_axes']=tuple(cfg['parametric_axes'])
+        payload=state.get('rba') if isinstance(state,dict) else None
         if not isinstance(payload,dict) or set(payload)!={'settings','attention'} or payload['settings']!=self.signature:raise ValueError('RBA checkpoint configuration differs.')
         value=payload['attention'];steps=state.get('iter');cap=max(1. if self.settings['initialization']=='normalized' else 0.,self.settings['rate']/(1-self.settings['decay']))
         # Conservative floating-point envelope; recurrence weights are never clamped.

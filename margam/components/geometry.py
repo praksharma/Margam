@@ -96,6 +96,15 @@ def fluid_spatial_measure(config) -> float:
     return area
 
 
+def _thin_evenly(rows: list[list[float]], count: int) -> list[list[float]]:
+    """Deterministically thin an ordered sequence to ``count`` evenly spaced rows."""
+    total = len(rows)
+    if total <= count:
+        return rows
+    # Exact integer midpoint indexing guarantees strictly increasing indices in [0, total - 1].
+    return [rows[((2 * i + 1) * total) // (2 * count)] for i in range(count)]
+
+
 def sample_fluid_box(lower, upper, count: int, method: str, seed: int, obstacle: dict | None = None) -> list[list[float]]:
     """Sample up to ``count`` points strictly in the fluid region of a bounding box."""
     if not obstacle:
@@ -112,18 +121,62 @@ def sample_fluid_box(lower, upper, count: int, method: str, seed: int, obstacle:
         box_vol = max(1e-12, (upper[0] - lower[0]) * (upper[1] - lower[1]))
         obs_vol = math.pi * (float(obstacle['radius']) ** 2)
     fluid_frac = max(0.05, min(1.0, 1.0 - obs_vol / box_vol))
+
+    if method == 'grid':
+        # Prefer a complete symmetric Cartesian grid minus the obstacle without
+        # truncating any coordinate slab.
+        target_n = min(100000, max(count, int(math.ceil(count / fluid_frac))))
+        raw = sample_box(lower, upper, target_n, 'grid', seed)
+        valid = [row for row, keep in zip(raw, fluid_mask(raw, obstacle, strict_interior=True)) if keep]
+        if len(valid) > count:
+            raw_base = sample_box(lower, upper, count, 'grid', seed)
+            base_valid = [row for row, keep in zip(raw_base, fluid_mask(raw_base, obstacle, strict_interior=True)) if keep]
+            valid = base_valid if base_valid else _thin_evenly(valid, count)
+        if not valid:
+            # Tiny budgets on a centered obstacle can place the lone side=1 cell
+            # center inside the solid; retry progressively finer grids.
+            dim = len(lower)
+            side = 2
+            while side ** dim <= 100000:
+                raw_try = sample_box(lower, upper, side ** dim, 'grid', seed)
+                valid = [row for row, keep in zip(raw_try, fluid_mask(raw_try, obstacle, strict_interior=True)) if keep]
+                if valid:
+                    valid = _thin_evenly(valid, count)
+                    break
+                side += 1
+        if not valid:
+            raise ValueError('No interior points remained outside the solid obstacle; increase point budget or shrink the obstacle.')
+        return valid
+
+    if method in ('hammersley', 'stratified'):
+        # Both Hammersley (ordered along axis 0) and stratified DFS leaves are
+        # spatially ordered; oversample and thin evenly across the full sequence
+        # instead of truncating the tail.
+        batch_n = min(100000, max(count, int(math.ceil(count / fluid_frac * 1.25))))
+        valid: list[list[float]] = []
+        for attempt in range(3):
+            attempt_seed = (int(seed) + attempt * 104729) % (2 ** 31)
+            raw = sample_box(lower, upper, batch_n, method, attempt_seed)
+            valid = [row for row, keep in zip(raw, fluid_mask(raw, obstacle, strict_interior=True)) if keep]
+            if len(valid) >= count or batch_n >= 100000:
+                break
+            ratio = (batch_n / max(1, len(valid))) if valid else 2.0
+            batch_n = min(100000, max(batch_n * 2, int(math.ceil(count * ratio * 1.25))))
+        if len(valid) >= count:
+            return _thin_evenly(valid, count)
+        if valid:
+            return valid
+        raise ValueError('No interior points remained outside the solid obstacle; increase point budget or shrink the obstacle.')
+
     oversample = min(100000, max(count, int(math.ceil(count / fluid_frac * 1.25))))
     collected: list[list[float]] = []
-    # For structured/grid/hammersley/stratified initial draws, use the requested method on attempt 0,
-    # then deterministic random retries only if needed to reach count for random sampling.
-    max_attempts = 8 if method == 'random' else 1
-    for attempt in range(max_attempts):
+    for attempt in range(8):
         need = count - len(collected)
         if need <= 0:
             break
         batch_n = oversample if attempt == 0 else min(100000, max(need, int(math.ceil(need / fluid_frac * 1.5))))
         attempt_seed = (int(seed) + attempt * 104729) % (2 ** 31)
-        raw = sample_box(lower, upper, batch_n, method if attempt == 0 else 'random', attempt_seed)
+        raw = sample_box(lower, upper, batch_n, 'random', attempt_seed)
         if not raw:
             continue
         mask = fluid_mask(raw, obstacle, strict_interior=True)

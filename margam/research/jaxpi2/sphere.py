@@ -100,10 +100,16 @@ class SpatialPools:
         """Construct deterministic analytic 3D spatial pools without external CAD files."""
         if volume_count < 1 or boundary_count < 1:
             raise ValueError("Pool counts must be positive integers.")
+        if not all(math.isfinite(v) for v in (near_outer_radius, wake_upper_x, wake_half_width)):
+            raise ValueError("Refinement parameters must be finite.")
         rng = np.random.default_rng(seed)
         low = np.asarray(domain.lower, dtype=np.float64)
         high = np.asarray(domain.upper, dtype=np.float64)
         r_in = float(domain.radius)
+        if near_outer_radius <= r_in:
+            raise ValueError("near_outer_radius must be strictly greater than domain.radius.")
+        if wake_half_width <= 0.0:
+            raise ValueError("wake_half_width must be positive.")
 
         def sample_box_outside_sphere(lo, hi, count, max_radius=None):
             collected = []
@@ -121,11 +127,18 @@ class SpatialPools:
             return np.concatenate(collected, axis=0)[:count]
 
         fluid = sample_box_outside_sphere(low, high, volume_count)
-        near_lo = np.full(3, -near_outer_radius, dtype=np.float64)
-        near_hi = np.full(3, near_outer_radius, dtype=np.float64)
+        near_lo = np.maximum(low, np.full(3, -near_outer_radius, dtype=np.float64))
+        near_hi = np.minimum(high, np.full(3, near_outer_radius, dtype=np.float64))
+        if (near_hi <= near_lo).any():
+            raise ValueError("Near-sphere refinement box must have positive extent inside the domain.")
         near = sample_box_outside_sphere(near_lo, near_hi, volume_count, max_radius=near_outer_radius)
-        wake_lo = np.array([r_in, -wake_half_width, -wake_half_width], dtype=np.float64)
-        wake_hi = np.array([wake_upper_x, wake_half_width, wake_half_width], dtype=np.float64)
+        wake_lo = np.array([r_in, max(low[1], -wake_half_width), max(low[2], -wake_half_width)], dtype=np.float64)
+        wake_hi = np.array(
+            [min(high[0], wake_upper_x), min(high[1], wake_half_width), min(high[2], wake_half_width)],
+            dtype=np.float64,
+        )
+        if (wake_hi <= wake_lo).any():
+            raise ValueError("Wake refinement box must have positive extent inside the domain.")
         wake = sample_box_outside_sphere(wake_lo, wake_hi, volume_count)
 
         normals = rng.standard_normal((boundary_count, 3))

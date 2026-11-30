@@ -104,12 +104,27 @@ def _write(path,tree):
         if temporary is not None and os.path.exists(temporary):os.unlink(temporary)
 
 
+def _project_steady_parametric(data):
+    """Strip trailing parametric axes for steady ParaView exports after checking finiteness."""
+    config=data.get('config')
+    if not getattr(config,'parametric_axes',()):return data
+    st_dim=len(getattr(config,'spatial_time_bounds',config.bounds)[0])
+    full_dim=len(config.bounds[0])
+    try:points=np.asarray(data['points'],dtype=np.float64)
+    except (KeyError,TypeError,ValueError):return data
+    if points.ndim==2 and points.shape[1]==full_dim and full_dim>st_dim:
+        if not np.isfinite(points).all():raise ValueError('VTI export requires finite coordinates.')
+        return dict(data,points=points[:,:st_dim].tolist())
+    return data
+
+
 def export_vti(path,data,*,time=None):
     """Export explicit regular-grid predictions; optional time is physical time."""
     if getattr(data.get('config'),'is_time_dependent',False):raise ValueError('Space–time results require a physical-time PVD series, not a spatial VTI plane.')
     path=Path(path)
     if path.suffix.lower()!='.vti':raise ValueError('A VTI snapshot needs a .vti filename.')
-    tree=_reference_arrays(_document(_grid(data),time),data)
+    projected=_project_steady_parametric(data)
+    tree=_reference_arrays(_document(_grid(projected),time),projected)
     _write(path,tree)
     return path
 
@@ -175,7 +190,7 @@ def export_pvd(path,frames,*,unstructured=False,supplied=False):
 
 
 def export_spacetime_pvd(path,data):
-    """Spatial 1D/2D frames at physical times, with optional cylinder exclusion."""
+    """Spatial 1D/2D/3D frames at physical times, with optional obstacle exclusion."""
     from .outputs import evaluation_points
     config=data.get('config')
     if not getattr(config,'is_time_dependent',False):raise ValueError('Explicit space–time coordinates are required.')
@@ -184,11 +199,14 @@ def export_spacetime_pvd(path,data):
     expected=np.asarray(evaluation_points(config,count),dtype=float);points=np.asarray(data.get('points'),dtype=float);values=np.asarray(data.get('values'),dtype=float)
     fields=list(data.get('fields',['u']))
     if values.ndim==1:values=values[:,None]
-    if points.shape!=expected.shape or values.shape!=(len(expected),len(fields)) or not np.isfinite(values).all() or not np.allclose(points,expected,rtol=0,atol=1e-7):raise ValueError('Invalid ordered space–time result grid.')
-    lower,upper=config.bounds;times=np.linspace(lower[-1],upper[-1],count);per=len(points)//count
+    lower,upper=getattr(config,'spatial_time_bounds',config.bounds)
+    st_dim=len(lower)
+    expected_cmp=expected[:,:st_dim] if getattr(config,'parametric_axes',()) and points.ndim==2 and points.shape[1]==st_dim else expected
+    if points.shape!=expected_cmp.shape or values.shape!=(len(expected_cmp),len(fields)) or not np.isfinite(points).all() or not np.isfinite(values).all() or not np.allclose(points,expected_cmp,rtol=0,atol=1e-7):raise ValueError('Invalid ordered space–time result grid.')
+    times=np.linspace(lower[-1],upper[-1],count);per=len(points)//count;spatial_dim=st_dim-1
     reference=data.get('reference')
     if reference is not None:
         reference=np.asarray(reference,dtype=float)
         if reference.shape!=np.asarray(data['values']).shape or not np.isfinite(reference).all():raise ValueError('Reference arrays must match point fields.')
-    frames=((float(time),dict(points=points[i*per:(i+1)*per,:-1].tolist(),values=values[i*per:(i+1)*per].tolist(),fields=fields,reference=None if reference is None else reference[i*per:(i+1)*per].tolist())) for i,time in enumerate(times))
+    frames=((float(time),dict(points=points[i*per:(i+1)*per,:spatial_dim].tolist(),values=values[i*per:(i+1)*per].tolist(),fields=fields,reference=None if reference is None else reference[i*per:(i+1)*per].tolist())) for i,time in enumerate(times))
     return export_pvd(path,frames,unstructured=getattr(config,'has_obstacle',False))
