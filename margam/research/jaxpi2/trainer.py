@@ -601,7 +601,6 @@ class Jaxpi2SphereTrainer(Trainer):
             type(min_causal) not in (int, float) or not math.isfinite(min_causal) or min_causal < 0.0
         ):
             raise ValueError("Invalid checkpoint minimum_causal_weight.")
-
         def _valid_weight_map(table, expected_names):
             return (
                 isinstance(table, dict)
@@ -618,7 +617,6 @@ class Jaxpi2SphereTrainer(Trainer):
             raise ValueError("Invalid checkpoint weights.")
         if not _valid_weight_map(state["pts_weights"], expected_pts_keys):
             raise ValueError("Invalid checkpoint pts_weights.")
-
         loss_history = state["loss_history"]
         training_history = state["training_history"]
         if (
@@ -722,14 +720,20 @@ class Jaxpi2SphereTrainer(Trainer):
         elif state["cuda_rng"] != []:
             raise ValueError("CPU checkpoint cannot contain CUDA RNG state.")
 
-        # Snapshot all mutable live state so any load error rolls back cleanly without poisoning the trainer.
+        # Snapshot all mutable live state (tensors, optimizer, and RNGs) before applying any update.
         old_network = deepcopy(self.network.state_dict())
         old_prev = deepcopy(self._prev_network.state_dict()) if self._prev_network is not None else None
         old_init = deepcopy(self._init_network.state_dict()) if self._init_network is not None else None
         old_opt = deepcopy(self.optimizer.state_dict())
-        old_sampler_rng = self.sampler.generator.get_state().clone()
-        old_torch_rng = torch.get_rng_state().clone()
-        old_cuda_rng = [t.clone() for t in torch.cuda.get_rng_state_all()] if self.device.type == "cuda" else None
+        old_sampler_rng = expected_sampler_rng.detach().cpu().clone()
+        old_torch_rng = expected_torch_rng.detach().cpu().clone()
+        old_cuda_rng = (
+            [t.detach().cpu().clone() for t in torch.cuda.get_rng_state_all()]
+            if self.device.type == "cuda"
+            else None
+        )
+        # Perform all fallible state_dict and RNG restorations first; commit scalar/history
+        # attributes only after every restoration succeeds so failure leaves live state untouched.
         try:
             self.network.load_state_dict(state["network"], strict=True)
             if self._prev_network is not None:
@@ -753,6 +757,7 @@ class Jaxpi2SphereTrainer(Trainer):
             if old_cuda_rng is not None:
                 torch.cuda.set_rng_state_all(old_cuda_rng)
             raise
+
         self.iter = steps
         self.weights = deepcopy(state["weights"])
         self.pts_weights = deepcopy(state["pts_weights"])

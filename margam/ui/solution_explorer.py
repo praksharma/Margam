@@ -1721,9 +1721,9 @@ class SolutionExplorerWindow(QMainWindow):
 
     def _emit_closed_and_quit(self):
         self.closed.emit()
-        if self._quit_app_on_close:
-            app = QApplication.instance()
-            if app is not None and not any(w is not self and w.isVisible() for w in app.topLevelWidgets()):
+        app = QApplication.instance()
+        if app is not None and (self._quit_app_on_close or app.quitOnLastWindowClosed()):
+            if not _ACTIVE_CLOSING_EXPLORERS and not any(w is not self and w.isVisible() for w in app.topLevelWidgets()):
                 app.quit()
 
     def closeEvent(self, event):

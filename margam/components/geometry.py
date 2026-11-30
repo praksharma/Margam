@@ -106,47 +106,71 @@ def _thin_evenly(rows: list[list[float]], count: int) -> list[list[float]]:
 
 
 def sample_fluid_box(lower, upper, count: int, method: str, seed: int, obstacle: dict | None = None) -> list[list[float]]:
-    """Sample up to ``count`` points strictly in the fluid region of a bounding box."""
+    """Sample up to ``count`` points strictly in the fluid region of a bounding box.
+
+    Structured lattices (``grid``) return complete symmetric layers covering the
+    entire bounding box rather than truncating lexicographically ordered rows.
+    ``hammersley`` and ``stratified`` keep full-domain coverage by uniformly
+    subsampling across the entire sequence if oversampling exceeds ``count``.
+    ``random`` uses deterministic i.i.d. rejection sampling up to ``count``.
+    """
     if not obstacle:
         return sample_box(lower, upper, count, method, seed)
     if count <= 0:
         return []
-    # Estimate obstacle fraction so rejection sampling usually fills count in one pass.
+    dim = len(lower)
+    # Estimate obstacle fraction so rejection sampling targets count accurately.
     box_vol = 1.0
     obs_vol = 0.0
-    if obstacle.get('kind') == 'sphere' and len(lower) >= 3:
+    if obstacle.get('kind') == 'sphere' and dim >= 3:
         box_vol = max(1e-12, (upper[0] - lower[0]) * (upper[1] - lower[1]) * (upper[2] - lower[2]))
         obs_vol = (4.0 / 3.0) * math.pi * (float(obstacle['radius']) ** 3)
-    elif obstacle.get('kind') == 'cylinder' and len(lower) >= 2:
+    elif obstacle.get('kind') == 'cylinder' and dim >= 2:
         box_vol = max(1e-12, (upper[0] - lower[0]) * (upper[1] - lower[1]))
         obs_vol = math.pi * (float(obstacle['radius']) ** 2)
     fluid_frac = max(0.05, min(1.0, 1.0 - obs_vol / box_vol))
 
     if method == 'grid':
-        # Prefer a complete symmetric Cartesian grid minus the obstacle without
-        # truncating any coordinate slab.
-        target_n = min(100000, max(count, int(math.ceil(count / fluid_frac))))
-        raw = sample_box(lower, upper, target_n, 'grid', seed)
-        valid = [row for row, keep in zip(raw, fluid_mask(raw, obstacle, strict_interior=True)) if keep]
-        if len(valid) > count:
-            raw_base = sample_box(lower, upper, count, 'grid', seed)
-            base_valid = [row for row, keep in zip(raw_base, fluid_mask(raw_base, obstacle, strict_interior=True)) if keep]
-            valid = base_valid if base_valid else _thin_evenly(valid, count)
-        if not valid:
-            # Tiny budgets on a centered obstacle can place the lone side=1 cell
-            # center inside the solid; retry progressively finer grids.
-            dim = len(lower)
-            side = 2
-            while side ** dim <= 100000:
-                raw_try = sample_box(lower, upper, side ** dim, 'grid', seed)
-                valid = [row for row, keep in zip(raw_try, fluid_mask(raw_try, obstacle, strict_interior=True)) if keep]
-                if valid:
-                    valid = _thin_evenly(valid, count)
+        # Choose the largest complete symmetric per-axis grid side whose fluid count <= count.
+        max_side = 1
+        while (max_side + 1) ** dim <= 100000:
+            max_side += 1
+        est_total = min(100000, max(count, int(math.ceil(count / fluid_frac))))
+        est_side = max(1, min(max_side, int(round(est_total ** (1.0 / dim)))))
+
+        def _grid_fluid(side: int) -> list[list[float]]:
+            raw = sample_box(lower, upper, side ** dim, 'grid', seed)
+            mask = fluid_mask(raw, obstacle, strict_interior=True)
+            return [row for row, keep in zip(raw, mask) if keep]
+
+        best_rows: list[list[float]] = []
+        side = est_side
+        rows = _grid_fluid(side)
+        if len(rows) <= count:
+            best_rows = rows
+            while side < max_side:
+                cand = _grid_fluid(side + 1)
+                if len(cand) > count:
                     break
+                best_rows = cand
                 side += 1
-        if not valid:
+        else:
+            while side > 1:
+                side -= 1
+                cand = _grid_fluid(side)
+                if len(cand) <= count:
+                    best_rows = cand
+                    break
+        if not best_rows:
+            # Tiny count where even the smallest non-empty grid exceeds count: thin evenly across the full grid.
+            for probe_side in range(2, max_side + 1):
+                cand = _grid_fluid(probe_side)
+                if cand:
+                    best_rows = cand if len(cand) <= count else _thin_evenly(cand, count)
+                    break
+        if not best_rows:
             raise ValueError('No interior points remained outside the solid obstacle; increase point budget or shrink the obstacle.')
-        return valid
+        return best_rows
 
     if method in ('hammersley', 'stratified'):
         # Both Hammersley (ordered along axis 0) and stratified DFS leaves are
@@ -168,6 +192,7 @@ def sample_fluid_box(lower, upper, count: int, method: str, seed: int, obstacle:
             return valid
         raise ValueError('No interior points remained outside the solid obstacle; increase point budget or shrink the obstacle.')
 
+    # Uniform random: i.i.d. rejection sampling fills exact count with uniform fluid coverage.
     oversample = min(100000, max(count, int(math.ceil(count / fluid_frac * 1.25))))
     collected: list[list[float]] = []
     for attempt in range(8):

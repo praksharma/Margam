@@ -282,10 +282,10 @@ def _load_npz(path: Path) -> SolutionDataset:
         if not cols:
             raise ValueError("NPZ file must contain a 'points' array or coordinate arrays ('x', 'y', 'z', 't').")
         # If coordinate arrays are 1D axes of a regular meshgrid, expand when axes differ in length
-        # OR when candidate field arrays match the Cartesian product shape (including square/cubic grids),
-        # while preserving packed (N, C) matrices on paired 1D coordinate columns.
+        # OR when candidate field arrays indicate a Cartesian grid (and not paired 1D / packed (N, C) rows).
         lengths = tuple(int(c.size) for c in cols)
         expand_grid = False
+        packed_keys = {"values", "pred", "prediction", "fields", "reference", "ref", "truth"}
         if all(c.ndim == 1 for c in cols) and len(cols) > 1:
             if len(set(lengths)) > 1:
                 expand_grid = True
@@ -293,19 +293,22 @@ def _load_npz(path: Path) -> SolutionDataset:
                 import math
                 prod_len = math.prod(lengths)
                 single_len = lengths[0]
-                packed_keys = {"values", "pred", "prediction", "fields", "reference", "ref", "truth"}
+                has_grid_evidence = False
+                has_paired_evidence = False
                 for k, arr in arrays.items():
                     if k in used or arr.dtype.kind not in ("f", "i", "u"):
                         continue
-                    if arr.ndim == len(cols) and arr.shape == lengths and (len(cols) >= 3 or k not in packed_keys):
-                        expand_grid = True
-                        break
-                    if arr.ndim == len(cols) + 1 and arr.shape[: len(cols)] == lengths:
-                        expand_grid = True
-                        break
-                    if arr.ndim == 1 and prod_len != single_len and arr.size == prod_len:
-                        expand_grid = True
-                        break
+                    if arr.ndim == 1 and arr.size == single_len:
+                        has_paired_evidence = True
+                    elif k in packed_keys and arr.ndim == 2 and arr.shape[0] == single_len:
+                        has_paired_evidence = True
+                    elif arr.ndim == len(cols) and arr.shape == lengths and (len(cols) >= 3 or k not in packed_keys):
+                        has_grid_evidence = True
+                    elif arr.ndim == len(cols) + 1 and arr.shape[: len(cols)] == lengths:
+                        has_grid_evidence = True
+                    elif k not in packed_keys and arr.ndim == 1 and prod_len != single_len and arr.size == prod_len:
+                        has_grid_evidence = True
+                expand_grid = has_grid_evidence and not has_paired_evidence
         if expand_grid:
             grid_shape = lengths
             mesh = np.meshgrid(*cols, indexing="ij")
@@ -324,6 +327,10 @@ def _load_npz(path: Path) -> SolutionDataset:
             if ncols == 4
             else ("u", "v", "p")
             if ncols == 3
+            else ("u", "v")
+            if ncols == 2
+            else ("u",)
+            if ncols == 1
             else tuple(f"f{i}" for i in range(ncols))
         )
         if key in ("values", "pred", "prediction", "fields"):
@@ -349,6 +356,8 @@ def _load_npz(path: Path) -> SolutionDataset:
             continue
         if grid_shape is not None and arr.ndim == len(grid_shape) + 1 and arr.shape[: len(grid_shape)] == grid_shape:
             _unpack_matrix(k, arr.reshape(n, arr.shape[-1]))
+        elif k in packed_keys and arr.ndim == 2 and arr.shape[0] == n:
+            _unpack_matrix(k, arr)
         elif arr.size == n:
             flat = arr.astype(np.float64).reshape(-1)
             if k.startswith("ref_"):
@@ -360,8 +369,7 @@ def _load_npz(path: Path) -> SolutionDataset:
             elif not k.startswith("error"):
                 fields[k] = flat
         elif arr.ndim == 2 and arr.shape[0] == n:
-            if k in ("values", "pred", "prediction", "fields", "reference", "ref", "truth"):
-                _unpack_matrix(k, arr)
+            _unpack_matrix(k, arr)
 
     if not fields:
         raise ValueError("NPZ file contains no field arrays matching the coordinate point count.")
